@@ -15,6 +15,10 @@ import type {
   McpServerItem,
   MemoryItem,
   PersonaPreset,
+  RpgCodexCategory,
+  RpgCodexEntry,
+  RpgIllustrateOptions,
+  RpgSessionSettings,
   SessionDetail,
   SessionPlan,
   SessionSummary,
@@ -319,13 +323,23 @@ function normalizeMessages(raw: unknown): ChatMessage[] {
       const imgPath = String(rec.path ?? '');
       const imgUrl = resolveMediaUrl(String(rec.url ?? (imgPath ? getRawFileUrl(imgPath) : '')));
       return {
+        id: typeof rec.id === 'string' ? rec.id : undefined,
         path: imgPath,
         url: imgUrl,
+        filename: typeof rec.filename === 'string' ? rec.filename : undefined,
         prompt: typeof rec.prompt === 'string' ? rec.prompt : undefined,
+        negative_prompt: typeof rec.negative_prompt === 'string' ? rec.negative_prompt : undefined,
         seed: typeof rec.seed === 'number' ? rec.seed : null,
         width: typeof rec.width === 'number' ? rec.width : undefined,
         height: typeof rec.height === 'number' ? rec.height : undefined,
         elapsed_s: typeof rec.elapsed_s === 'number' ? rec.elapsed_s : undefined,
+        created_at: typeof rec.created_at === 'string' ? rec.created_at : undefined,
+        source_path: typeof rec.source_path === 'string' ? rec.source_path : undefined,
+        character_ids: Array.isArray(rec.character_ids) ? rec.character_ids.map(String) : undefined,
+        character_names: Array.isArray(rec.character_names) ? rec.character_names.map(String) : undefined,
+        reference_images: Array.isArray(rec.reference_images) ? rec.reference_images.map(String) : undefined,
+        consistency_mode: typeof rec.consistency_mode === 'string' ? rec.consistency_mode : undefined,
+        message_id: typeof rec.message_id === 'string' ? rec.message_id : undefined,
       };
     });
 
@@ -359,15 +373,16 @@ function normalizeMessages(raw: unknown): ChatMessage[] {
 }
 
 // Sessions
-export async function listSessions(): Promise<SessionSummary[]> {
-  const data = await requestJson<{ sessions?: SessionSummary[] } | SessionSummary[]>('/api/sessions');
+export async function listSessions(kind?: 'harness' | 'rpg'): Promise<SessionSummary[]> {
+  const path = kind ? `/api/sessions?kind=${encodeURIComponent(kind)}` : '/api/sessions';
+  const data = await requestJson<{ sessions?: SessionSummary[] } | SessionSummary[]>(path);
   return Array.isArray(data) ? data : (data.sessions ?? []);
 }
 
-export async function createSession(title?: string): Promise<SessionSummary> {
+export async function createSession(title?: string, kind: 'harness' | 'rpg' = 'harness'): Promise<SessionSummary> {
   return requestJson<SessionSummary>('/api/sessions', {
     method: 'POST',
-    body: JSON.stringify(title ? { title } : {}),
+    body: JSON.stringify({ ...(title ? { title } : {}), kind }),
   });
 }
 
@@ -377,6 +392,7 @@ export async function getSession(sessionId: string): Promise<SessionDetail> {
     id: String(data.id ?? sessionId),
     title: String(data.title ?? 'Untitled thread'),
     workspace_path: typeof data.workspace_path === 'string' ? data.workspace_path : undefined,
+    kind: data.kind === 'rpg' ? 'rpg' : 'harness',
     created_at: String(data.created_at ?? ''),
     updated_at: String(data.updated_at ?? ''),
     messages: normalizeMessages(data.messages),
@@ -1225,4 +1241,287 @@ export function enhanceImagePrompt(prompt: string, mode = 'generate'): Promise<{
     method: 'POST',
     body: JSON.stringify({ prompt, mode }),
   });
+}
+
+// ------------------------------------------------------------------
+// RPG Story Mode ("???") API Client
+// ------------------------------------------------------------------
+
+function normalizeRpgEntry(raw: Record<string, unknown>): RpgCodexEntry {
+  const refPath = String(raw.reference_image_path ?? '');
+  const refUrl = refPath ? resolveMediaUrl(String(raw.reference_image_url || getRawFileUrl(refPath))) : '';
+  return {
+    id: String(raw.id ?? ''),
+    session_id: String(raw.session_id ?? ''),
+    category: (String(raw.category ?? 'character') as RpgCodexCategory),
+    name: String(raw.name ?? ''),
+    summary: String(raw.summary ?? ''),
+    appearance: String(raw.appearance ?? ''),
+    attributes: (raw.attributes && typeof raw.attributes === 'object' ? raw.attributes : {}) as Record<string, unknown>,
+    reference_image_path: refPath,
+    reference_image_url: refUrl,
+    pinned: Boolean(raw.pinned),
+    created_at: String(raw.created_at ?? ''),
+    updated_at: String(raw.updated_at ?? ''),
+  };
+}
+
+export async function streamRpgChat(
+  sessionId: string,
+  options: { message: string; enable_thinking?: boolean; temperature?: number; max_tokens?: number },
+  onEvent: (evt: SseEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch(apiUrl(`/api/rpg/sessions/${encodeURIComponent(sessionId)}/chat`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...getAuthHeaders() },
+    body: JSON.stringify(options),
+    signal,
+  });
+
+  if (!res.ok) {
+    let detail = `RPG stream failed (${res.status})`;
+    try {
+      const payload = await res.json();
+      if (typeof payload?.detail === 'string') detail = payload.detail;
+      else if (typeof payload?.error === 'string') detail = payload.error;
+    } catch {
+      // keep status fallback
+    }
+    throw new Error(detail);
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('Readable stream unavailable');
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const processBlock = (rawBlock: string) => {
+    const block = rawBlock.trim();
+    if (!block) return;
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const rawLine of block.split('\n')) {
+      const line = rawLine.trimEnd();
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const rawData = dataLines.join('\n');
+    if (rawData === '[DONE]') {
+      onEvent({ event: 'done', data: {} });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(rawData);
+      if (parsed && typeof parsed === 'object') {
+        onEvent({ event: eventName, data: parsed as Record<string, unknown> });
+      }
+    } catch {
+      onEvent({ event: eventName, data: { text: rawData } });
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    buffer = buffer.replace(/\r\n/g, '\n');
+    let boundaryIdx = buffer.indexOf('\n\n');
+    while (boundaryIdx !== -1) {
+      const block = buffer.slice(0, boundaryIdx);
+      buffer = buffer.slice(boundaryIdx + 2);
+      processBlock(block);
+      boundaryIdx = buffer.indexOf('\n\n');
+    }
+  }
+  if (buffer.trim()) processBlock(buffer);
+}
+
+export function stopRpgSession(sessionId: string): Promise<{ ok: boolean; stopped: boolean }> {
+  return requestJson(`/api/rpg/sessions/${encodeURIComponent(sessionId)}/stop`, {
+    method: 'POST',
+  });
+}
+
+export function getRpgSettings(sessionId: string): Promise<RpgSessionSettings> {
+  return requestJson(`/api/rpg/sessions/${encodeURIComponent(sessionId)}/settings`);
+}
+
+export function updateRpgSettings(
+  sessionId: string,
+  patch: Partial<Omit<RpgSessionSettings, 'session_id' | 'updated_at'>>,
+): Promise<RpgSessionSettings> {
+  return requestJson(`/api/rpg/sessions/${encodeURIComponent(sessionId)}/settings`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function listRpgCodex(
+  sessionId?: string,
+  category?: RpgCodexCategory,
+  includeGlobal = true,
+): Promise<RpgCodexEntry[]> {
+  const qs = new URLSearchParams();
+  if (sessionId !== undefined) qs.set('session_id', sessionId);
+  if (category) qs.set('category', category);
+  qs.set('include_global', includeGlobal ? 'true' : 'false');
+  const data = await requestJson<{ entries?: Record<string, unknown>[] }>(`/api/rpg/codex?${qs.toString()}`);
+  return (data.entries ?? []).map(normalizeRpgEntry);
+}
+
+export async function createRpgCodexEntry(payload: {
+  session_id: string;
+  category: RpgCodexCategory;
+  name: string;
+  summary?: string;
+  appearance?: string;
+  attributes?: Record<string, unknown>;
+  reference_image_path?: string;
+  pinned?: boolean;
+}): Promise<RpgCodexEntry> {
+  const data = await requestJson<Record<string, unknown>>('/api/rpg/codex', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return normalizeRpgEntry(data);
+}
+
+export async function updateRpgCodexEntry(
+  entryId: string,
+  patch: Partial<{
+    category: RpgCodexCategory;
+    name: string;
+    summary: string;
+    appearance: string;
+    attributes: Record<string, unknown>;
+    reference_image_path: string;
+    pinned: boolean;
+  }>,
+): Promise<RpgCodexEntry> {
+  const data = await requestJson<Record<string, unknown>>(`/api/rpg/codex/${encodeURIComponent(entryId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  return normalizeRpgEntry(data);
+}
+
+export function deleteRpgCodexEntry(entryId: string): Promise<{ ok: boolean }> {
+  return requestJson(`/api/rpg/codex/${encodeURIComponent(entryId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function generateRpgCharacterPortrait(
+  entryId: string,
+  opts?: { custom_prompt?: string; seed?: number | null; steps?: number; turbo?: boolean },
+): Promise<{ entry: RpgCodexEntry; image: GeneratedImageItem }> {
+  const data = await requestJson<{ entry: Record<string, unknown>; image: Record<string, unknown> }>(
+    `/api/rpg/codex/${encodeURIComponent(entryId)}/portrait`,
+    {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    },
+  );
+  const imgPath = String(data.image?.path ?? '');
+  return {
+    entry: normalizeRpgEntry(data.entry),
+    image: {
+      id: typeof data.image?.id === 'string' ? data.image.id : undefined,
+      path: imgPath,
+      url: resolveMediaUrl(String(data.image?.url ?? (imgPath ? getRawFileUrl(imgPath) : ''))),
+      prompt: typeof data.image?.prompt === 'string' ? data.image.prompt : undefined,
+      seed: typeof data.image?.seed === 'number' ? data.image.seed : null,
+      width: typeof data.image?.width === 'number' ? data.image.width : undefined,
+      height: typeof data.image?.height === 'number' ? data.image.height : undefined,
+    },
+  };
+}
+
+export async function uploadRpgCharacterPortrait(entryId: string, file: File): Promise<RpgCodexEntry> {
+  const form = new FormData();
+  form.append('file', file);
+  const data = await requestJson<{ entry: Record<string, unknown> }>(
+    `/api/rpg/codex/${encodeURIComponent(entryId)}/portrait/upload`,
+    { method: 'POST', body: form },
+  );
+  return normalizeRpgEntry(data.entry);
+}
+
+export async function promoteImageToCharacterPortrait(entryId: string, imagePath: string): Promise<RpgCodexEntry> {
+  const data = await requestJson<{ entry: Record<string, unknown> }>(
+    `/api/rpg/codex/${encodeURIComponent(entryId)}/portrait/upload`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ image_path: imagePath }),
+    },
+  );
+  return normalizeRpgEntry(data.entry);
+}
+
+export async function extractRpgCodex(sessionId: string): Promise<{ ok: boolean; added_or_updated: number; entries: RpgCodexEntry[] }> {
+  const data = await requestJson<{ ok: boolean; added_or_updated: number; entries?: Record<string, unknown>[] }>(
+    `/api/rpg/sessions/${encodeURIComponent(sessionId)}/codex/extract`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+  return {
+    ok: Boolean(data.ok),
+    added_or_updated: Number(data.added_or_updated ?? 0),
+    entries: (data.entries ?? []).map(normalizeRpgEntry),
+  };
+}
+
+export async function illustrateRpgBubble(
+  sessionId: string,
+  messageId: string,
+  opts?: RpgIllustrateOptions,
+): Promise<{ image: GeneratedImageItem; message: ChatMessage | null }> {
+  const data = await requestJson<{ image: Record<string, unknown>; message?: Record<string, unknown> | null }>(
+    `/api/rpg/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/illustrate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    },
+  );
+  const rawImg = data.image ?? {};
+  const imgPath = String(rawImg.path ?? '');
+  const image: GeneratedImageItem = {
+    id: typeof rawImg.id === 'string' ? rawImg.id : undefined,
+    path: imgPath,
+    url: resolveMediaUrl(String(rawImg.url ?? (imgPath ? getRawFileUrl(imgPath) : ''))),
+    filename: typeof rawImg.filename === 'string' ? rawImg.filename : undefined,
+    prompt: typeof rawImg.prompt === 'string' ? rawImg.prompt : undefined,
+    negative_prompt: typeof rawImg.negative_prompt === 'string' ? rawImg.negative_prompt : undefined,
+    seed: typeof rawImg.seed === 'number' ? rawImg.seed : null,
+    width: typeof rawImg.width === 'number' ? rawImg.width : undefined,
+    height: typeof rawImg.height === 'number' ? rawImg.height : undefined,
+    elapsed_s: typeof rawImg.elapsed_s === 'number' ? rawImg.elapsed_s : undefined,
+    created_at: typeof rawImg.created_at === 'string' ? rawImg.created_at : undefined,
+    character_ids: Array.isArray(rawImg.character_ids) ? rawImg.character_ids.map(String) : undefined,
+    character_names: Array.isArray(rawImg.character_names) ? rawImg.character_names.map(String) : undefined,
+    reference_images: Array.isArray(rawImg.reference_images) ? rawImg.reference_images.map(String) : undefined,
+    consistency_mode: typeof rawImg.consistency_mode === 'string' ? rawImg.consistency_mode : undefined,
+    message_id: typeof rawImg.message_id === 'string' ? rawImg.message_id : messageId,
+  };
+  const msgList = data.message ? normalizeMessages([data.message]) : [];
+  return { image, message: msgList[0] ?? null };
+}
+
+export async function deleteRpgBubbleImage(
+  sessionId: string,
+  messageId: string,
+  imageId: string,
+): Promise<ChatMessage | null> {
+  const data = await requestJson<{ ok: boolean; message?: Record<string, unknown> }>(
+    `/api/rpg/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/images/${encodeURIComponent(imageId)}`,
+    { method: 'DELETE' },
+  );
+  const msgList = data.message ? normalizeMessages([data.message]) : [];
+  return msgList[0] ?? null;
 }

@@ -1,55 +1,54 @@
 @import "tailwindcss";
 
 /*
-  Qwen Harness Design System
-  Derived strictly from taste-skill 2.5.1:
-  - Palette: green-black-bone (#161c1a / #1f2725 / #e3e2da / #8e948d / #9fc7b8)
-    with optional light studio grade (#eeede8 / #e3e1da / #161c1a / #555a55 / #1f6b56)
+  Qwen Harness Design System — Pure Monochrome Edition
+  - Dark grade (default): obsidian/zinc monochrome (#09090b / #111113 / #1a1a1d / #f4f4f5 / #8b8b92)
+  - Light grade: crisp paper/ink monochrome (#fafafa / #f2f2f3 / #e6e6e8 / #09090b / #686870)
   - Type: Instrument Sans + DM Mono
   - Radius: sharp (4px / 6px / 8px)
-  - Rules: 90-95% neutral chrome, <= 3% accent, zero violet/lavender, zero glassmorphism,
-    zero neon glows, zero resting drop shadows, crisp 1px hairlines, tactile step/press motion.
+  - Rules: pure monochrome chrome, zero green/teal/violet/neon, crisp 1px hairlines,
+    smooth cubic-bezier drawer & panel motion, tactile press feedback.
 */
 
 :root,
 html[data-grade="evening"] {
-  --bg: #161c1a;
-  --surface: #1f2725;
-  --surface-raised: #26302d;
-  --surface-inset: #111614;
-  --ink: #e3e2da;
-  --ink-soft: #c9c9c0;
-  --muted: #8e948d;
-  --accent: #9fc7b8;
-  --accent-ink: #161c1a;
-  --action: #9fc7b8;
-  --action-ink: #161c1a;
+  --bg: #09090b;
+  --surface: #111113;
+  --surface-raised: #1a1a1d;
+  --surface-inset: #050506;
+  --ink: #f4f4f5;
+  --ink-soft: #d4d4d8;
+  --muted: #8b8b92;
+  --accent: #f4f4f5;
+  --accent-ink: #09090b;
+  --action: #fafafa;
+  --action-ink: #09090b;
 
-  --line: rgba(227, 226, 218, 0.11);
-  --line-strong: rgba(227, 226, 218, 0.22);
+  --line: rgba(255, 255, 255, 0.09);
+  --line-strong: rgba(255, 255, 255, 0.19);
 
-  /* Quiet architectural status tones (zero violet, zero neon) */
-  --status-ok: #7eb899;
-  --status-ok-bg: rgba(126, 184, 153, 0.12);
-  --status-warn: #d4b06a;
-  --status-warn-bg: rgba(212, 176, 106, 0.12);
-  --status-err: #d4746a;
-  --status-err-bg: rgba(212, 116, 106, 0.12);
+  /* Quiet monochrome status tones */
+  --status-ok: #f4f4f5;
+  --status-ok-bg: rgba(255, 255, 255, 0.09);
+  --status-warn: #a1a1aa;
+  --status-warn-bg: rgba(255, 255, 255, 0.06);
+  --status-err: #e4e4e7;
+  --status-err-bg: rgba(255, 255, 255, 0.11);
 
-  /* Diff lines (taste-skill diff-review pattern) */
-  --diff-add-bg: rgba(126, 184, 153, 0.14);
-  --diff-add-ink: #a9d9be;
-  --diff-del-bg: rgba(212, 116, 106, 0.14);
-  --diff-del-ink: #e8a19a;
+  /* Diff lines (monochrome contrast) */
+  --diff-add-bg: rgba(255, 255, 255, 0.09);
+  --diff-add-ink: #f4f4f5;
+  --diff-del-bg: rgba(255, 255, 255, 0.04);
+  --diff-del-ink: #a1a1aa;
 
-  /* Code block surface & taste-skill syntax tokens (zero violet/lavender) */
-  --code-bg: #101513;
-  --syn-kw: #9fc7b8;
-  --syn-str: #c7b483;
-  --syn-num: #d4967a;
-  --syn-com: #6e7872;
-  --syn-fn: #d8dcd2;
-  --syn-tag: #7eb899;
+  /* Code block surface & monochrome syntax tokens */
+  --code-bg: #060607;
+  --syn-kw: #fafafa;
+  --syn-str: #c4c4cc;
+  --syn-num: #d4d4d8;
+  --syn-com: #63636a;
+  --syn-fn: #e4e4e7;
+  --syn-tag: #d4d4d8;
 
   --font-display: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-text: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -61,46 +60,48 @@ html[data-grade="evening"] {
   --r-btn: 4px;
 
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-drawer: cubic-bezier(0.22, 1, 0.36, 1);
   --m-in: 150ms;
   --m-out: 120ms;
   --m-press: 90ms;
+  --m-drawer: 260ms;
 }
 
 html[data-grade="light"] {
-  --bg: #eeede8;
-  --surface: #e4e2db;
-  --surface-raised: #dad8cf;
-  --surface-inset: #f6f5f1;
-  --ink: #161c1a;
-  --ink-soft: #2e3633;
-  --muted: #555b56;
-  --accent: #1d6452;
-  --accent-ink: #f6f5f1;
-  --action: #1d6452;
-  --action-ink: #f6f5f1;
+  --bg: #fafafa;
+  --surface: #f2f2f3;
+  --surface-raised: #e6e6e8;
+  --surface-inset: #ffffff;
+  --ink: #09090b;
+  --ink-soft: #27272a;
+  --muted: #686870;
+  --accent: #111113;
+  --accent-ink: #fafafa;
+  --action: #111113;
+  --action-ink: #fafafa;
 
-  --line: rgba(22, 28, 26, 0.12);
-  --line-strong: rgba(22, 28, 26, 0.24);
+  --line: rgba(9, 9, 11, 0.10);
+  --line-strong: rgba(9, 9, 11, 0.22);
 
-  --status-ok: #1d6b4c;
-  --status-ok-bg: rgba(29, 107, 76, 0.11);
-  --status-warn: #8c6218;
-  --status-warn-bg: rgba(140, 98, 24, 0.11);
-  --status-err: #a4382f;
-  --status-err-bg: rgba(164, 56, 47, 0.11);
+  --status-ok: #18181b;
+  --status-ok-bg: rgba(9, 9, 11, 0.08);
+  --status-warn: #52525b;
+  --status-warn-bg: rgba(9, 9, 11, 0.05);
+  --status-err: #09090b;
+  --status-err-bg: rgba(9, 9, 11, 0.10);
 
-  --diff-add-bg: rgba(29, 107, 76, 0.12);
-  --diff-add-ink: #14543a;
-  --diff-del-bg: rgba(164, 56, 47, 0.12);
-  --diff-del-ink: #88261e;
+  --diff-add-bg: rgba(9, 9, 11, 0.08);
+  --diff-add-ink: #09090b;
+  --diff-del-bg: rgba(9, 9, 11, 0.03);
+  --diff-del-ink: #52525b;
 
-  --code-bg: #e8e6df;
-  --syn-kw: #1d6452;
-  --syn-str: #7a5c1c;
-  --syn-num: #9a4528;
-  --syn-com: #767d77;
-  --syn-fn: #23302b;
-  --syn-tag: #1f6b4c;
+  --code-bg: #f0f0f2;
+  --syn-kw: #09090b;
+  --syn-str: #52525b;
+  --syn-num: #3f3f46;
+  --syn-com: #71717a;
+  --syn-fn: #18181b;
+  --syn-tag: #27272a;
 }
 
 *,
@@ -170,8 +171,8 @@ body {
 
 @media (hover: hover) and (pointer: fine) {
   .btn-primary:hover:not(:disabled) {
-    background-color: color-mix(in oklab, var(--action) 86%, var(--ink));
-    border-color: color-mix(in oklab, var(--action) 86%, var(--ink));
+    background-color: color-mix(in oklab, var(--action) 84%, var(--bg));
+    border-color: color-mix(in oklab, var(--action) 84%, var(--bg));
     transform: translateY(-1px);
     transition-duration: var(--m-in);
   }
@@ -535,6 +536,151 @@ body {
 
 ::-webkit-scrollbar-thumb:hover {
   background: color-mix(in oklab, var(--ink) 28%, transparent);
+}
+
+/* Smooth Drawer / Sidebar / Panel Motion */
+.drawer-shell-desktop {
+  overflow: hidden;
+  flex-shrink: 0;
+  height: 100%;
+  transition:
+    width var(--m-drawer) var(--ease-drawer),
+    opacity 200ms var(--ease-drawer);
+  will-change: width, opacity;
+}
+
+.drawer-shell-desktop[data-dragging="true"] {
+  transition: none !important;
+}
+
+.drawer-inner-left {
+  height: 100%;
+  transition: transform var(--m-drawer) var(--ease-drawer);
+  will-change: transform;
+}
+
+.drawer-inner-right {
+  height: 100%;
+  transition: transform var(--m-drawer) var(--ease-drawer);
+  will-change: transform;
+}
+
+.drawer-shell-mobile-left {
+  position: fixed;
+  top: 3rem;
+  bottom: 0;
+  left: 0;
+  z-index: 40;
+  width: 280px;
+  max-width: 85vw;
+  transition:
+    transform var(--m-drawer) var(--ease-drawer),
+    opacity 200ms var(--ease-drawer);
+  will-change: transform, opacity;
+}
+
+.drawer-shell-mobile-right {
+  position: fixed;
+  top: 3rem;
+  bottom: 0;
+  right: 0;
+  z-index: 40;
+  width: min(360px, 92vw);
+  transition:
+    transform var(--m-drawer) var(--ease-drawer),
+    opacity 200ms var(--ease-drawer);
+  will-change: transform, opacity;
+}
+
+.drawer-backdrop {
+  position: fixed;
+  top: 3rem;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  background-color: rgba(0, 0, 0, 0.62);
+  transition: opacity 220ms var(--ease-drawer);
+}
+
+@keyframes viewFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.view-fade-in {
+  animation: viewFadeIn 200ms var(--ease-drawer);
+}
+
+@keyframes bubbleEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.bubble-enter {
+  animation: bubbleEnter 220ms var(--ease-drawer);
+}
+
+@keyframes imageReveal {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.image-reveal {
+  animation: imageReveal 280ms var(--ease-drawer);
+}
+
+@keyframes modalEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.modal-enter {
+  animation: modalEnter 180ms var(--ease-drawer);
+}
+
+@keyframes monoShimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.mono-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--surface-inset) 0%,
+    var(--surface-raised) 50%,
+    var(--surface-inset) 100%
+  );
+  background-size: 200% 100%;
+  animation: monoShimmer 1.6s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

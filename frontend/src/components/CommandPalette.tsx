@@ -3,6 +3,7 @@ import {
   BookMarked,
   Clock,
   Cpu,
+  Dices,
   FileCode,
   FolderOpen,
   GitBranch,
@@ -89,6 +90,7 @@ export function CommandPalette({
       { id: 'act-mount', label: 'Mount local workspace folder', hint: 'Workspace', group: 'Action', icon: FolderOpen, run: onOpenMountPrompt },
       { id: 'act-grade', label: 'Toggle studio grade (evening / light)', hint: 'Theme', group: 'Action', icon: Cpu, run: onToggleGrade },
       { id: 'mode-harness', label: 'Go to Agent harness', hint: 'Mode', group: 'Mode', icon: MessageSquare, run: () => onSwitchMode('harness') },
+      { id: 'mode-rpg', label: 'Go to ??? (Story RPG chat)', hint: 'Mode', group: 'Mode', icon: Dices, run: () => onSwitchMode('rpg') },
       { id: 'mode-studio', label: 'Go to Image studio', hint: 'Mode', group: 'Mode', icon: ImageIcon, run: () => onSwitchMode('studio') },
       { id: 'mode-memory', label: 'Go to Memory vault', hint: 'Mode', group: 'Mode', icon: BookMarked, run: () => onSwitchMode('memory') },
       { id: 'mode-mcp', label: 'Go to MCP, tools & skills', hint: 'Mode', group: 'Mode', icon: Wrench, run: () => onSwitchMode('mcp') },
@@ -167,14 +169,14 @@ export function CommandPalette({
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-4"
-      style={{ backgroundColor: 'rgba(10, 13, 12, 0.72)' }}
+      style={{ backgroundColor: 'rgba(0, 0, 0, 0.72)' }}
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="Command palette"
     >
       <div
-        className="w-full max-w-[560px] overflow-hidden"
+        className="modal-enter w-full max-w-[560px] overflow-hidden"
         style={{
           backgroundColor: 'var(--surface)',
           border: '1px solid var(--line-strong)',

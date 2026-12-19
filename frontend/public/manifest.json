@@ -4,8 +4,8 @@
   "description": "Mobile & desktop workbench for Qwen4-35B-A3B and Qwen-Image-2.1 on Google Colab.",
   "start_url": "./",
   "display": "standalone",
-  "background_color": "#161c1a",
-  "theme_color": "#161c1a",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
   "icons": [
     {
       "src": "./favicon.svg",

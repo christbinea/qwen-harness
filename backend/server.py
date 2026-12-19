@@ -28,6 +28,7 @@ from backend.colab_client import ColabBridgeError, ColabClient
 from backend.config import DATA_DIR, PERSONA_PRESETS, PROJECT_ROOT, ConfigManager
 from backend.hooks import HookManager
 from backend.memory import MemoryStore
+from backend.rpg import RpgEngine
 from backend.skills import SkillManager
 from backend.tools import BrowserManager, MCPManager, ToolRegistry, build_default_registry
 from backend.tools.shell import _kill_process_tree, _run_subprocess_sync
@@ -65,6 +66,66 @@ class GpuModeRequest(BaseModel):
 
 class CreateSessionRequest(BaseModel):
     title: str = "New Session"
+    kind: str = "harness"
+
+
+class RpgChatRequest(BaseModel):
+    message: str
+    enable_thinking: bool | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: int | None = Field(default=None, ge=64, le=16384)
+
+
+class RpgSettingsPatchRequest(BaseModel):
+    premise: str | None = None
+    art_style: str | None = None
+    negative_prompt: str | None = None
+    aspect_ratio: str | None = None
+    auto_track_memory: bool | None = None
+    image_consistency_mode: str | None = None
+    seed_base: int | None = None
+
+
+class RpgCodexCreateRequest(BaseModel):
+    session_id: str = ""
+    category: str = "character"
+    name: str
+    summary: str = ""
+    appearance: str = ""
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    reference_image_path: str = ""
+    pinned: bool = True
+
+
+class RpgCodexPatchRequest(BaseModel):
+    category: str | None = None
+    name: str | None = None
+    summary: str | None = None
+    appearance: str | None = None
+    attributes: dict[str, Any] | None = None
+    reference_image_path: str | None = None
+    pinned: bool | None = None
+
+
+class RpgPortraitRequest(BaseModel):
+    custom_prompt: str = ""
+    seed: int | None = None
+    steps: int = Field(default=4, ge=1, le=50)
+    turbo: bool = True
+
+
+class RpgIllustrateRequest(BaseModel):
+    custom_prompt: str = ""
+    character_ids: list[str] = Field(default_factory=list)
+    use_reference_images: bool = True
+    aspect_ratio: str | None = None
+    width: int | None = Field(default=None, ge=256, le=2048)
+    height: int | None = Field(default=None, ge=256, le=2048)
+    steps: int = Field(default=4, ge=1, le=50)
+    turbo: bool = True
+    seed: int | None = None
+    art_style_override: str | None = None
+    use_llm_director: str = "auto"
 
 
 class UpdateSessionRequest(BaseModel):
@@ -302,6 +363,12 @@ def create_app(
         skill_manager=skill_manager,
         hook_manager=hook_manager,
     )
+    rpg_engine = RpgEngine(
+        config_manager=config_manager,
+        memory_store=memory_store,
+        workspace_manager=workspace_manager,
+        colab_client=colab_client,
+    )
     automation_scheduler = AutomationScheduler(memory_store, orchestrator)
     dist_dir = Path(frontend_dist_dir) if frontend_dist_dir else FRONTEND_DIST_DIR
 
@@ -398,6 +465,7 @@ def create_app(
     app.state.workflow_manager = workflow_manager
     app.state.hook_manager = hook_manager
     app.state.orchestrator = orchestrator
+    app.state.rpg_engine = rpg_engine
     app.state.automation_scheduler = automation_scheduler
 
     # ------------------------------------------------------------------
@@ -496,13 +564,14 @@ def create_app(
     # ------------------------------------------------------------------
 
     @app.get("/api/sessions")
-    async def list_sessions() -> dict[str, Any]:
-        return {"sessions": memory_store.list_sessions()}
+    async def list_sessions(kind: str | None = Query(default=None)) -> dict[str, Any]:
+        return {"sessions": memory_store.list_sessions(kind=kind)}
 
     @app.post("/api/sessions")
     async def create_session(body: CreateSessionRequest | None = None) -> dict[str, Any]:
         title = body.title if body else "New Session"
-        return memory_store.create_session(title=title, workspace_path=str(workspace_manager.root))
+        kind = body.kind if body else "harness"
+        return memory_store.create_session(title=title, workspace_path=str(workspace_manager.root), kind=kind)
 
     @app.get("/api/sessions/{session_id}")
     async def get_session(session_id: str) -> dict[str, Any]:
@@ -521,6 +590,7 @@ def create_app(
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, Any]:
         orchestrator.stop_session(session_id)
+        rpg_engine.stop_session(session_id)
         deleted = memory_store.delete_session(session_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Session not found")
@@ -1459,6 +1529,211 @@ def create_app(
             return {"ok": True, "prompt": enhanced or raw_prompt}
         except ColabBridgeError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # RPG Story Mode ("???") — Pure Chat, Isolated Codex, Bubble Art
+    # ------------------------------------------------------------------
+
+    @app.post("/api/rpg/sessions/{session_id}/chat")
+    async def rpg_chat_session(session_id: str, body: RpgChatRequest) -> StreamingResponse:
+        if memory_store.get_session(session_id, include_messages=False) is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        async def event_stream() -> AsyncIterator[str]:
+            async for event_type, payload in rpg_engine.stream_rpg_turn(
+                session_id,
+                body.message,
+                enable_thinking=body.enable_thinking,
+                temperature=body.temperature,
+                max_tokens=body.max_tokens,
+            ):
+                yield _sse_format(event_type, payload)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/rpg/sessions/{session_id}/stop")
+    async def rpg_stop_session(session_id: str) -> dict[str, Any]:
+        stopped = rpg_engine.stop_session(session_id)
+        return {"ok": True, "stopped": stopped}
+
+    @app.get("/api/rpg/sessions/{session_id}/settings")
+    async def get_rpg_settings_endpoint(session_id: str) -> dict[str, Any]:
+        if memory_store.get_session(session_id, include_messages=False) is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return memory_store.get_rpg_settings(session_id)
+
+    @app.put("/api/rpg/sessions/{session_id}/settings")
+    async def update_rpg_settings_endpoint(session_id: str, body: RpgSettingsPatchRequest) -> dict[str, Any]:
+        if memory_store.get_session(session_id, include_messages=False) is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return memory_store.update_rpg_settings(session_id, **body.model_dump(exclude_unset=True))
+
+    @app.get("/api/rpg/codex")
+    async def list_rpg_codex_endpoint(
+        session_id: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        include_global: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        entries = memory_store.list_rpg_codex(
+            session_id=session_id,
+            category=category,
+            include_global=include_global,
+        )
+        return {"entries": entries}
+
+    @app.post("/api/rpg/codex")
+    async def create_rpg_codex_endpoint(body: RpgCodexCreateRequest) -> dict[str, Any]:
+        try:
+            return memory_store.add_rpg_codex_entry(
+                session_id=body.session_id,
+                category=body.category,
+                name=body.name,
+                summary=body.summary,
+                appearance=body.appearance,
+                attributes=body.attributes,
+                reference_image_path=body.reference_image_path,
+                pinned=body.pinned,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/rpg/codex/{entry_id}")
+    async def patch_rpg_codex_endpoint(entry_id: str, body: RpgCodexPatchRequest) -> dict[str, Any]:
+        updated = memory_store.update_rpg_codex_entry(entry_id, **body.model_dump(exclude_none=True))
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Codex entry not found")
+        return updated
+
+    @app.delete("/api/rpg/codex/{entry_id}")
+    async def delete_rpg_codex_endpoint(entry_id: str) -> dict[str, Any]:
+        deleted = memory_store.delete_rpg_codex_entry(entry_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Codex entry not found")
+        return {"ok": True, "id": entry_id}
+
+    @app.post("/api/rpg/codex/{entry_id}/portrait")
+    async def generate_rpg_portrait_endpoint(entry_id: str, body: RpgPortraitRequest | None = None) -> dict[str, Any]:
+        req = body or RpgPortraitRequest()
+        try:
+            return await rpg_engine.generate_character_portrait(
+                entry_id,
+                custom_prompt=req.custom_prompt,
+                seed=req.seed,
+                steps=req.steps,
+                turbo=req.turbo,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ColabBridgeError as exc:
+            raise HTTPException(status_code=exc.status_code or 503, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Portrait generation failed: {exc}") from exc
+
+    @app.post("/api/rpg/codex/{entry_id}/portrait/upload")
+    async def upload_rpg_portrait_endpoint(entry_id: str, request: Request) -> dict[str, Any]:
+        entry = memory_store.get_rpg_codex_entry(entry_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Codex entry not found")
+        content_type = request.headers.get("content-type", "").lower()
+        rel_path = ""
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            upload = form.get("file") or form.get("image")
+            if upload is None or not hasattr(upload, "read"):
+                raise HTTPException(status_code=400, detail="Provide an image file in 'file'")
+            raw_bytes = await upload.read()
+            if not raw_bytes:
+                raise HTTPException(status_code=400, detail="Uploaded image file is empty")
+            orig_name = str(getattr(upload, "filename", None) or "ref.png")
+            ext = Path(orig_name).suffix.lower()
+            if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+                ext = ".png"
+            short = uuid.uuid4().hex[:6]
+            saved = workspace_manager.save_generated_image(
+                raw_bytes,
+                prompt=f"Uploaded reference portrait for {entry['name']}",
+                mode="rpg_portrait",
+                filename=f"rpg_ref_{entry_id[:8]}_{short}{ext}",
+            )
+            rel_path = saved["path"]
+        else:
+            try:
+                body = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+            candidate = str(body.get("image_path") or "").strip()
+            if not candidate:
+                raise HTTPException(status_code=400, detail="Provide image_path or multipart image file")
+            try:
+                target = workspace_manager.resolve_path(candidate)
+                if not target.exists() or target.is_dir():
+                    raise HTTPException(status_code=404, detail=f"Image file not found: {candidate}")
+                rel_path = workspace_manager.to_rel_posix(target)
+            except PathTraversalError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        updated = memory_store.update_rpg_codex_entry(entry_id, reference_image_path=rel_path)
+        return {"ok": True, "entry": updated}
+
+    @app.post("/api/rpg/sessions/{session_id}/codex/extract")
+    async def extract_rpg_codex_endpoint(session_id: str) -> dict[str, Any]:
+        if memory_store.get_session(session_id, include_messages=False) is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        try:
+            return await rpg_engine.extract_codex_from_session(session_id)
+        except ColabBridgeError as exc:
+            raise HTTPException(status_code=exc.status_code or 503, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Codex sync failed: {exc}") from exc
+
+    @app.post("/api/rpg/sessions/{session_id}/messages/{message_id}/illustrate")
+    async def illustrate_rpg_bubble_endpoint(
+        session_id: str,
+        message_id: str,
+        body: RpgIllustrateRequest | None = None,
+    ) -> dict[str, Any]:
+        req = body or RpgIllustrateRequest()
+        try:
+            return await rpg_engine.illustrate_bubble(
+                session_id,
+                message_id,
+                custom_prompt=req.custom_prompt,
+                character_ids=req.character_ids or None,
+                use_reference_images=req.use_reference_images,
+                aspect_ratio=req.aspect_ratio,
+                width=req.width,
+                height=req.height,
+                steps=req.steps,
+                turbo=req.turbo,
+                seed=req.seed,
+                art_style_override=req.art_style_override,
+                use_llm_director=req.use_llm_director,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ColabBridgeError as exc:
+            raise HTTPException(status_code=exc.status_code or 503, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Scene illustration failed: {exc}") from exc
+
+    @app.delete("/api/rpg/sessions/{session_id}/messages/{message_id}/images/{image_id}")
+    async def delete_rpg_bubble_image_endpoint(
+        session_id: str,
+        message_id: str,
+        image_id: str,
+    ) -> dict[str, Any]:
+        updated = memory_store.remove_message_image(session_id, message_id, image_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Message not found")
+        return {"ok": True, "message": updated}
 
     # ------------------------------------------------------------------
     # Frontend Static Assets & SPA Fallback

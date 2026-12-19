@@ -1000,7 +1000,7 @@ export function ImageStudioView({
       {lightboxOpen && selectedImage && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-6"
-          style={{ backgroundColor: 'rgba(10, 13, 12, 0.86)' }}
+          style={{ backgroundColor: 'rgba(0, 0, 0, 0.86)' }}
           onClick={() => setLightboxOpen(false)}
           role="dialog"
           aria-modal="true"

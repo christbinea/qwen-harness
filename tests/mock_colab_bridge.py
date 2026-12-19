@@ -211,15 +211,25 @@ def create_mock_colab_app(state: MockColabBridgeState) -> FastAPI:
     async def edit_image(request: Request, authorization: str | None = Header(default=None)):
         _verify_auth(authorization)
         body = await request.json()
-        state.requests_log.append({"path": "/v1/images/edits", "method": "POST", "body": {k: ("<b64>" if k == "image_b64" else v) for k, v in body.items()}})
+        images_list = [s for s in (body.get("images_b64") or []) if isinstance(s, str) and s.strip()]
+        single_img = body.get("image_b64")
+        all_refs: list[str] = []
+        if single_img and isinstance(single_img, str) and single_img.strip():
+            all_refs.append(single_img.strip())
+        all_refs.extend(images_list)
+        if not all_refs:
+            raise HTTPException(status_code=400, detail="image_b64 or images_b64 is required")
+        sanitized = {
+            k: (f"<b64:{len(v)}>" if k == "images_b64" and isinstance(v, list) else ("<b64>" if k == "image_b64" else v))
+            for k, v in body.items()
+        }
+        sanitized["ref_count"] = len(all_refs)
+        state.requests_log.append({"path": "/v1/images/edits", "method": "POST", "body": sanitized})
         state.active_mode = "image"
         state.vram_used_mb = 11650
-        image_b64 = body.get("image_b64")
-        if not image_b64:
-            raise HTTPException(status_code=400, detail="image_b64 is required")
         seed = int(body.get("seed")) if body.get("seed") is not None else 7777
         try:
-            png_bytes, out_w, out_h = _edit_test_png(image_b64, body.get("width"), body.get("height"), seed)
+            png_bytes, out_w, out_h = _edit_test_png(all_refs[0], body.get("width"), body.get("height"), seed)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid image_b64: {exc}") from exc
         b64_json = base64.b64encode(png_bytes).decode("ascii")
@@ -266,6 +276,8 @@ def create_mock_colab_app(state: MockColabBridgeState) -> FastAPI:
             scenario = "xml_fallback"
         elif "[SCENARIO:SHELL_APPROVAL]" in user_text:
             scenario = "shell_approval"
+        elif "[SCENARIO:RPG_STATE]" in user_text:
+            scenario = "rpg_state"
         elif "[SCENARIO:PLAIN]" in user_text:
             scenario = "plain"
 
@@ -381,6 +393,28 @@ def create_mock_colab_app(state: MockColabBridgeState) -> FastAPI:
                 chunks.append(_sse_chunk({"role": "assistant", "content": final_text}))
                 chunks.append(_sse_chunk({}, finish_reason="stop"))
                 non_stream_message = {"role": "assistant", "content": final_text}
+
+        elif scenario == "rpg_state":
+            narrative = (
+                "Lantern light flickers across the wet cobblestones as Lyra steps out of the archway, "
+                "holding a cold Obsidian Key between gloved fingers. \"Keep your voice down,\" she murmurs, "
+                "glancing toward the bell tower."
+            )
+            state_block = (
+                '\n<rpg_state>{"upsert":['
+                '{"category":"character","name":"Lyra","summary":"Silver-eyed scout watching the bell tower",'
+                '"appearance":"young woman with braided ash-white hair, thin scar over left brow, charcoal wool cloak, brass compass necklace"},'
+                '{"category":"inventory","name":"Obsidian Key","summary":"Cold volcanic stone key etched with runes",'
+                '"attributes":{"qty":1,"equipped":true}},'
+                '{"category":"location","name":"Rain-slick Archway","summary":"Old stone gate beneath the bell tower"}'
+                ']}</rpg_state>'
+            )
+            full_text = narrative + state_block
+            mid = len(narrative) // 2
+            chunks.append(_sse_chunk({"role": "assistant", "content": narrative[:mid]}))
+            chunks.append(_sse_chunk({"content": narrative[mid:] + state_block}))
+            chunks.append(_sse_chunk({}, finish_reason="stop"))
+            non_stream_message = {"role": "assistant", "content": full_text}
 
         elif scenario == "ui_demo":
             if tool_count == 0 and tools:
