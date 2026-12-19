@@ -954,8 +954,8 @@ print("Keep this Colab tab open while using your local harness.")
 
     cell6_harness = r'''
 # @title 6. (Option B — Phone & GitHub Pages) Start Full Harness Backend on Colab + Magic Link
-GITHUB_REPO_URL = ""  # @param {type:"string"}
-GITHUB_PAGES_URL = ""  # @param {type:"string"}
+GITHUB_REPO_URL = "https://github.com/christbinea/qwen-harness.git"  # @param {type:"string"}
+GITHUB_PAGES_URL = "https://christbinea.github.io/qwen-harness/"  # @param {type:"string"}
 
 import json
 import os
