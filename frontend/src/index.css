@@ -1,0 +1,548 @@
+@import "tailwindcss";
+
+/*
+  Qwen Harness Design System
+  Derived strictly from taste-skill 2.5.1:
+  - Palette: green-black-bone (#161c1a / #1f2725 / #e3e2da / #8e948d / #9fc7b8)
+    with optional light studio grade (#eeede8 / #e3e1da / #161c1a / #555a55 / #1f6b56)
+  - Type: Instrument Sans + DM Mono
+  - Radius: sharp (4px / 6px / 8px)
+  - Rules: 90-95% neutral chrome, <= 3% accent, zero violet/lavender, zero glassmorphism,
+    zero neon glows, zero resting drop shadows, crisp 1px hairlines, tactile step/press motion.
+*/
+
+:root,
+html[data-grade="evening"] {
+  --bg: #161c1a;
+  --surface: #1f2725;
+  --surface-raised: #26302d;
+  --surface-inset: #111614;
+  --ink: #e3e2da;
+  --ink-soft: #c9c9c0;
+  --muted: #8e948d;
+  --accent: #9fc7b8;
+  --accent-ink: #161c1a;
+  --action: #9fc7b8;
+  --action-ink: #161c1a;
+
+  --line: rgba(227, 226, 218, 0.11);
+  --line-strong: rgba(227, 226, 218, 0.22);
+
+  /* Quiet architectural status tones (zero violet, zero neon) */
+  --status-ok: #7eb899;
+  --status-ok-bg: rgba(126, 184, 153, 0.12);
+  --status-warn: #d4b06a;
+  --status-warn-bg: rgba(212, 176, 106, 0.12);
+  --status-err: #d4746a;
+  --status-err-bg: rgba(212, 116, 106, 0.12);
+
+  /* Diff lines (taste-skill diff-review pattern) */
+  --diff-add-bg: rgba(126, 184, 153, 0.14);
+  --diff-add-ink: #a9d9be;
+  --diff-del-bg: rgba(212, 116, 106, 0.14);
+  --diff-del-ink: #e8a19a;
+
+  /* Code block surface & taste-skill syntax tokens (zero violet/lavender) */
+  --code-bg: #101513;
+  --syn-kw: #9fc7b8;
+  --syn-str: #c7b483;
+  --syn-num: #d4967a;
+  --syn-com: #6e7872;
+  --syn-fn: #d8dcd2;
+  --syn-tag: #7eb899;
+
+  --font-display: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-text: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "DM Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+  --r-btn: 4px;
+
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --m-in: 150ms;
+  --m-out: 120ms;
+  --m-press: 90ms;
+}
+
+html[data-grade="light"] {
+  --bg: #eeede8;
+  --surface: #e4e2db;
+  --surface-raised: #dad8cf;
+  --surface-inset: #f6f5f1;
+  --ink: #161c1a;
+  --ink-soft: #2e3633;
+  --muted: #555b56;
+  --accent: #1d6452;
+  --accent-ink: #f6f5f1;
+  --action: #1d6452;
+  --action-ink: #f6f5f1;
+
+  --line: rgba(22, 28, 26, 0.12);
+  --line-strong: rgba(22, 28, 26, 0.24);
+
+  --status-ok: #1d6b4c;
+  --status-ok-bg: rgba(29, 107, 76, 0.11);
+  --status-warn: #8c6218;
+  --status-warn-bg: rgba(140, 98, 24, 0.11);
+  --status-err: #a4382f;
+  --status-err-bg: rgba(164, 56, 47, 0.11);
+
+  --diff-add-bg: rgba(29, 107, 76, 0.12);
+  --diff-add-ink: #14543a;
+  --diff-del-bg: rgba(164, 56, 47, 0.12);
+  --diff-del-ink: #88261e;
+
+  --code-bg: #e8e6df;
+  --syn-kw: #1d6452;
+  --syn-str: #7a5c1c;
+  --syn-num: #9a4528;
+  --syn-com: #767d77;
+  --syn-fn: #23302b;
+  --syn-tag: #1f6b4c;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-text);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  overflow: hidden;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Instant focus ring per taste-skill (2px solid --action, 2px offset, zero animation) */
+:focus-visible {
+  outline: 2px solid var(--action);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--accent) 28%, transparent);
+}
+
+/* Tactile buttons (taste-skill motion.md: 1px step up on hover, 1px sink + scale 0.985 on press) */
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background-color: var(--action);
+  color: var(--action-ink);
+  border: 1px solid var(--action);
+  border-radius: var(--r-btn);
+  font-weight: 500;
+  font-size: 13.5px;
+  line-height: 1;
+  padding: 9px 14px;
+  cursor: pointer;
+  transition:
+    background-color var(--m-out) var(--ease),
+    border-color var(--m-out) var(--ease),
+    transform var(--m-out) var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-primary:hover:not(:disabled) {
+    background-color: color-mix(in oklab, var(--action) 86%, var(--ink));
+    border-color: color-mix(in oklab, var(--action) 86%, var(--ink));
+    transform: translateY(-1px);
+    transition-duration: var(--m-in);
+  }
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: translateY(1px) scale(0.985);
+  transition-duration: var(--m-press);
+}
+
+.btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background-color: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-btn);
+  font-weight: 500;
+  font-size: 13.5px;
+  line-height: 1;
+  padding: 9px 13px;
+  cursor: pointer;
+  transition:
+    background-color var(--m-out) var(--ease),
+    border-color var(--m-out) var(--ease),
+    transform var(--m-out) var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-secondary:hover:not(:disabled) {
+    background-color: var(--surface-raised);
+    border-color: color-mix(in oklab, var(--ink) 32%, transparent);
+    transform: translateY(-1px);
+    transition-duration: var(--m-in);
+  }
+}
+
+.btn-secondary:active:not(:disabled) {
+  transform: translateY(1px) scale(0.985);
+  transition-duration: var(--m-press);
+}
+
+.btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background-color: var(--status-err-bg);
+  color: var(--status-err);
+  border: 1px solid color-mix(in oklab, var(--status-err) 45%, transparent);
+  border-radius: var(--r-btn);
+  font-weight: 500;
+  font-size: 13.5px;
+  line-height: 1;
+  padding: 9px 13px;
+  cursor: pointer;
+  transition:
+    background-color var(--m-out) var(--ease),
+    transform var(--m-out) var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-danger:hover:not(:disabled) {
+    background-color: color-mix(in oklab, var(--status-err) 22%, transparent);
+    transform: translateY(-1px);
+    transition-duration: var(--m-in);
+  }
+}
+
+.btn-danger:active:not(:disabled) {
+  transform: translateY(1px) scale(0.985);
+  transition-duration: var(--m-press);
+}
+
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background-color var(--m-out) var(--ease),
+    color var(--m-out) var(--ease),
+    border-color var(--m-out) var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-icon:hover:not(:disabled) {
+    background-color: var(--surface-raised);
+    color: var(--ink);
+    border-color: var(--line);
+  }
+}
+
+.btn-icon:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Tactile field inputs (taste-skill system.md & motion.md) */
+.field-input {
+  width: 100%;
+  background-color: var(--surface-inset);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  padding: 8px 11px;
+  font-size: 14px;
+  line-height: 1.45;
+  font-family: var(--font-text);
+  transition: border-color 140ms var(--ease);
+}
+
+.field-input:focus {
+  outline: none;
+  border-color: var(--action);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--action) 22%, transparent);
+}
+
+.field-input::placeholder {
+  color: var(--muted);
+  opacity: 0.85;
+}
+
+/* Tactile switch (taste-skill motion.md: transform only, 180ms) */
+.m-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background-color: var(--surface-inset);
+  border: 1px solid var(--line-strong);
+  padding: 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color 180ms var(--ease),
+    border-color 180ms var(--ease);
+}
+
+.m-switch[aria-checked="true"] {
+  background-color: var(--action);
+  border-color: var(--action);
+}
+
+.m-switch-knob {
+  display: block;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background-color: var(--muted);
+  transform: translateX(0);
+  transition:
+    transform 180ms var(--ease),
+    background-color 180ms var(--ease);
+}
+
+.m-switch[aria-checked="true"] .m-switch-knob {
+  background-color: var(--action-ink);
+  transform: translateX(15px);
+}
+
+/* Linked card subtle hover lift (2px per taste-skill motion.md) */
+.interactive-card {
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  transition:
+    transform 180ms var(--ease),
+    border-color 180ms var(--ease),
+    background-color 180ms var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .interactive-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--line-strong);
+    background-color: var(--surface-raised);
+  }
+}
+
+/* Photograph / generated image hover zoom (1.025 inside clipped frame per motion.md) */
+.media-frame {
+  overflow: hidden;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background-color: var(--surface-inset);
+}
+
+.media-frame img {
+  transition: transform 450ms var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .media-frame:hover img {
+    transform: scale(1.025);
+  }
+}
+
+/* Subtle resize handle between panes */
+.pane-resizer {
+  width: 4px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background-color: transparent;
+  position: relative;
+  z-index: 5;
+  transition: background-color 140ms var(--ease);
+}
+
+.pane-resizer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  left: 1px;
+  width: 1px;
+  background-color: var(--line);
+}
+
+.pane-resizer:hover,
+.pane-resizer[data-dragging="true"] {
+  background-color: color-mix(in oklab, var(--action) 35%, transparent);
+}
+
+/* Markdown editorial prose inside Harness */
+.harness-prose {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--ink);
+  word-wrap: break-word;
+}
+
+.harness-prose > *:first-child {
+  margin-top: 0;
+}
+
+.harness-prose > *:last-child {
+  margin-bottom: 0;
+}
+
+.harness-prose p {
+  margin: 0.65em 0;
+}
+
+.harness-prose h1,
+.harness-prose h2,
+.harness-prose h3,
+.harness-prose h4 {
+  font-family: var(--font-display);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  margin: 1.1em 0 0.45em;
+  line-height: 1.25;
+}
+
+.harness-prose h1 { font-size: 1.35em; }
+.harness-prose h2 { font-size: 1.2em; }
+.harness-prose h3 { font-size: 1.06em; }
+
+.harness-prose ul,
+.harness-prose ol {
+  margin: 0.6em 0;
+  padding-left: 1.4em;
+}
+
+.harness-prose ul {
+  list-style-type: disc;
+}
+
+.harness-prose ol {
+  list-style-type: decimal;
+}
+
+.harness-prose li {
+  margin: 0.25em 0;
+}
+
+.harness-prose blockquote {
+  margin: 0.8em 0;
+  padding: 0.2em 0 0.2em 0.9em;
+  border-left: 2px solid var(--line-strong);
+  color: var(--ink-soft);
+}
+
+.harness-prose a {
+  color: var(--action);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+
+.harness-prose code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 0.1em 0.35em;
+}
+
+.harness-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.9em 0;
+  font-size: 13.5px;
+}
+
+.harness-prose th,
+.harness-prose td {
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.harness-prose th {
+  font-weight: 500;
+  color: var(--muted);
+  border-bottom-color: var(--line-strong);
+}
+
+.harness-prose hr {
+  border: none;
+  border-top: 1px solid var(--line);
+  margin: 1.1em 0;
+}
+
+/* Thin restrained scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in oklab, var(--ink) 16%, transparent);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklab, var(--ink) 28%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

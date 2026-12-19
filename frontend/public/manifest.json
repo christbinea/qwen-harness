@@ -1,0 +1,17 @@
+{
+  "name": "Qwen Harness",
+  "short_name": "Qwen Harness",
+  "description": "Mobile & desktop workbench for Qwen4-35B-A3B and Qwen-Image-2.1 on Google Colab.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#161c1a",
+  "theme_color": "#161c1a",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

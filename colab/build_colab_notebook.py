@@ -1,0 +1,1280 @@
+"""Build and validate Qwen_Harness_Colab_GPU.ipynb from colab/gpu_bridge.py.
+
+Generates a valid nbformat 4 Google Colab notebook (default GPU: L4 24GB;
+also supports A100 40/80GB and T4 15GB) hosting:
+1. AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF (llama.cpp b13005 CUDA 12.8 on 127.0.0.1:18080)
+2. chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized + 4-step Turbo LoRA on
+   base Qwen/Qwen-Image-2.1 (Diffusers QwenImage21Pipeline)
+3. Unified FastAPI GPU Bridge (gpu_bridge.py on 127.0.0.1:18000) behind a
+   cloudflared quick tunnel with mandatory Bearer token auth and smart VRAM swap.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import sys
+from pathlib import Path
+
+COLAB_DIR = Path(__file__).resolve().parent
+BRIDGE_PATH = COLAB_DIR / "gpu_bridge.py"
+OUTPUT_IPYNB = COLAB_DIR / "Qwen_Harness_Colab_GPU.ipynb"
+
+
+def _to_source_lines(text: str) -> list[str]:
+    """Convert text into nbformat source line list preserving newlines."""
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return []
+    return lines
+
+
+def _md_cell(text: str) -> dict:
+    return {
+        "cell_type": "markdown",
+        "metadata": {},
+        "source": _to_source_lines(text.lstrip("\n")),
+    }
+
+
+def _code_cell(code: str) -> dict:
+    cleaned = code.lstrip("\n")
+    # Validate pure Python syntax before emitting into the notebook.
+    ast.parse(cleaned)
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {},
+        "outputs": [],
+        "source": _to_source_lines(cleaned),
+    }
+
+
+def build_notebook() -> dict:
+    bridge_src = BRIDGE_PATH.read_text(encoding="utf-8")
+    # Validate gpu_bridge.py parses cleanly as well.
+    ast.parse(bridge_src, filename=str(BRIDGE_PATH))
+
+    cell0_md = """
+# Qwen Harness — Dual-Model Uncensored GPU Bridge (Google Colab)
+
+Self-contained Colab GPU backend powering your local **Qwen Harness** (`http://127.0.0.1:4173`) over a private, **Bearer-token-authenticated** Cloudflare tunnel.
+
+### Models Hosted
+1. **LLM (Chat, Thinking & Tool Calling):** [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) via `ggml-org/llama.cpp` (`b13005` CUDA 12.8 prebuilt binary with automatic source-build fallback) on private loopback port `18080`.
+2. **Image Generation & Image Editing:** [`chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized`](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized) (quantized transformer + **4-step Turbo LoRA** `chatrlabs-omni-turbo-4step-fp32.safetensors`) paired with base [`Qwen/Qwen-Image-2.1`](https://huggingface.co/Qwen/Qwen-Image-2.1) text encoder (`Qwen3-VL-8B`), processor, and VAE via Diffusers `QwenImage21Pipeline`.
+
+### Automatic VRAM, Context & Quantization Strategy
+| Colab GPU | VRAM | Qwen4-35B-A3B GGUF | LLM Context Ladder (`-np 1 -ctk q4_0 -ctv q4_0`) | Qwen-Image-2.1 Transformer + Text Encoder | Residency Mode |
+| --- | --- | --- | --- | --- | --- |
+| **A100 / H100** | 80 GB | `AD-Q4_K_M` | `131072` -> `65536` -> `32768` | `FP8-torchao` (7.12 GB) + BF16 TE | Simultaneous (`both`) |
+| **A100** | 40 GB | `AD-Q4_K_M` | `131072` -> `65536` -> `32768` | `FP8-torchao` (7.12 GB) + BF16 TE | Auto-swap (isolated worker) |
+| **L4 (Primary)** | 24 GB | `AD-IQ3_S` | `65536` -> `32768` -> `16384` | `NF4-bnb` (3.67 GB) + **4-bit NF4 TE** (~10 GB CUDA) | Auto-swap (isolated worker) |
+| **T4** | 15 GB | `AD-IQ2_XS` | `32768` -> `16384` -> `8192` | `NF4-bnb` + **4-bit TE freed pre-denoise** + VAE slicing + 0.75x OOM retry | Auto-swap (isolated worker) |
+
+> **Reliability:** `Qwen-Image-2.1` runs inside a subprocess-isolated child worker (reclaiming 100% VRAM on unload and keeping `gpu_bridge.py` online even if image inference fails), image jobs use Cloudflare-timeout-proof async polling (`/v1/images/jobs`), and Cell 4 runs a lightweight auto-restart supervisor checked automatically by Cell 5.
+
+> **How to use:** Select **Runtime -> Change runtime type -> L4 GPU** (or A100 / T4), click **Runtime -> Run all**, then copy the **Connection URL** and **Bearer Token** printed by Cell 5 into your local Qwen Harness (**Compute** tab).
+"""
+
+    cell1_setup = '''
+# @title 1. GPU Check, Python Dependencies & llama.cpp (b13005 CUDA 12.8) Setup
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+def run(cmd, check=True):
+    print(f"$ {cmd}")
+    return subprocess.run(cmd, shell=True, check=check)
+
+print("=== GPU Info ===")
+smi = subprocess.check_output(
+    "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader",
+    shell=True,
+    text=True,
+).strip()
+print(smi)
+cuda_line = subprocess.check_output(
+    "nvidia-smi | grep -i 'CUDA Version' || true", shell=True, text=True
+).strip()
+print(cuda_line)
+
+print("\\n=== Installing aria2 ===")
+run("apt-get update -qq && apt-get install -y -qq aria2 >/dev/null")
+
+print("\\n=== Installing GPU Bridge & Qwen-Image-2.1 Diffusers Dependencies ===")
+pip_packages = [
+    "fastapi",
+    "uvicorn[standard]",
+    "httpx",
+    "pydantic>=2.0",
+    "pillow",
+    "huggingface_hub>=0.27.0",
+    "safetensors",
+    "accelerate>=1.0.0",
+    "peft>=0.14.0",
+    "bitsandbytes>=0.48.0",
+    "torchao",
+    "transformers>=5.17.0",
+    "diffusers>=0.42.1",
+]
+subprocess.run(
+    [sys.executable, "-m", "pip", "install", "-q", "--upgrade", *pip_packages],
+    check=True,
+)
+
+# Verify QwenImage21Pipeline is importable; fall back to diffusers git main if needed.
+check_diffusers = subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        "from diffusers import QwenImage21Pipeline, QwenImage21Transformer2DModel; print('Diffusers QwenImage21Pipeline OK')",
+    ],
+    capture_output=True,
+    text=True,
+)
+if check_diffusers.returncode != 0:
+    print("PyPI diffusers missing QwenImage21Pipeline; installing diffusers from GitHub main...")
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "-q",
+            "--upgrade",
+            "git+https://github.com/huggingface/diffusers.git",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from diffusers import QwenImage21Pipeline, QwenImage21Transformer2DModel; print('Diffusers git QwenImage21Pipeline OK')",
+        ],
+        check=True,
+    )
+else:
+    print(check_diffusers.stdout.strip())
+
+print("\\n=== Setting up ggml-org/llama.cpp b13005 (CUDA 12.8) ===")
+LLAMA_BIN_DIR = Path("/content/llama-bin")
+LLAMA_BIN_DIR.mkdir(parents=True, exist_ok=True)
+
+BASE_URL = "https://github.com/ggml-org/llama.cpp/releases/download/b13005"
+ARCHIVES = [
+    "llama-b13005-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    "cudart-llama-b13005-bin-ubuntu-cuda-12.8-x64.tar.gz",
+]
+
+for arc in ARCHIVES:
+    dst = f"/content/{arc}"
+    if not Path(dst).exists() or Path(dst).stat().st_size == 0:
+        run(f"curl -fL --retry 3 -o {dst} {BASE_URL}/{arc}")
+    run(f"tar -xzf {dst} -C {LLAMA_BIN_DIR}")
+
+def find_llama_env(root: Path):
+    bins = [b for b in root.rglob("llama-server") if b.is_file()]
+    if not bins:
+        return None, ""
+    server_bin = str(bins[0])
+    os.chmod(server_bin, 0o755)
+    so_dirs = sorted({str(p.parent) for p in root.rglob("*.so*")})
+    existing = os.environ.get("LD_LIBRARY_PATH", "")
+    ld_path = ":".join([*so_dirs, *([existing] if existing else [])])
+    return server_bin, ld_path
+
+server_bin, ld_path = find_llama_env(LLAMA_BIN_DIR)
+prebuilt_ok = False
+if server_bin:
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = ld_path
+    res = subprocess.run(
+        [server_bin, "--version"], env=env, capture_output=True, text=True
+    )
+    if res.returncode == 0:
+        prebuilt_ok = True
+        print(f"\\nPrebuilt llama-server OK: {server_bin}")
+        print(res.stdout.strip() or res.stderr.strip())
+    else:
+        print(f"\\nPrebuilt llama-server failed (rc={res.returncode}):\\n{res.stderr}")
+
+setup_mode = "prebuilt_b13005"
+if not prebuilt_ok:
+    setup_mode = "source_build_b13005"
+    print("\\n=== Falling back to building llama.cpp b13005 from source ===")
+    if Path("/content/llama.cpp").exists():
+        shutil.rmtree("/content/llama.cpp")
+    run(
+        "git clone --depth 1 --branch b13005 https://github.com/ggml-org/llama.cpp.git /content/llama.cpp"
+    )
+    run(
+        'cmake -S /content/llama.cpp -B /content/llama.cpp/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="75;80;89" -DLLAMA_CURL=OFF'
+    )
+    run(
+        'cmake --build /content/llama.cpp/build --config Release -j"$(nproc)" --target llama-server'
+    )
+    server_bin = "/content/llama.cpp/build/bin/llama-server"
+    existing = os.environ.get("LD_LIBRARY_PATH", "")
+    ld_path = (
+        f"/content/llama.cpp/build/bin:{existing}"
+        if existing
+        else "/content/llama.cpp/build/bin"
+    )
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = ld_path
+    res = subprocess.run(
+        [server_bin, "--version"], env=env, capture_output=True, text=True, check=True
+    )
+    print(f"Source-built llama-server OK: {server_bin}")
+    print(res.stdout.strip() or res.stderr.strip())
+
+Path("/content/llama_env.json").write_text(
+    json.dumps(
+        {
+            "server_bin": server_bin,
+            "ld_library_path": ld_path,
+            "setup_mode": setup_mode,
+        },
+        indent=2,
+    ),
+    encoding="utf-8",
+)
+print(f"\\nSaved /content/llama_env.json (mode={setup_mode})")
+'''
+
+    cell2_download = '''
+# @title 2. Download Qwen4-35B-A3B-Uncensored-GGUF & Pre-Cache Qwen-Image-2.1-Uncensored-Omni
+import json
+import subprocess
+import time
+from pathlib import Path
+from huggingface_hub import hf_hub_download, snapshot_download
+
+IMAGE_QUANT_VARIANT = "auto"  # @param ["auto", "nf4", "fp8", "bf16"]
+PRECACHE_IMAGE_MODEL = True  # @param {type:"boolean"}
+
+vram_mb = int(
+    subprocess.check_output(
+        "nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits",
+        shell=True,
+        text=True,
+    )
+    .strip()
+    .splitlines()[0]
+    .strip()
+)
+
+# 1) Auto-size AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF to GPU VRAM
+if vram_mb >= 38000:
+    model_file = "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf"
+elif vram_mb >= 21000:
+    model_file = "Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf"
+else:
+    model_file = "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf"
+
+model_dir = Path("/content/models")
+model_dir.mkdir(parents=True, exist_ok=True)
+model_path = model_dir / model_file
+llm_url = f"https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/{model_file}"
+
+print(f"Detected GPU VRAM: {vram_mb} MiB -> Selected LLM quant: {model_file}")
+
+t0 = time.time()
+if (
+    model_path.exists()
+    and model_path.stat().st_size > 1_000_000_000
+    and not (model_dir / f"{model_file}.aria2").exists()
+):
+    dl_seconds = 0.0
+    print(f"LLM already downloaded: {model_path} ({model_path.stat().st_size / 1e9:.2f} GB)")
+else:
+    cmd = [
+        "aria2c",
+        "-x",
+        "16",
+        "-s",
+        "16",
+        "-k",
+        "1M",
+        "--file-allocation=none",
+        "--continue=true",
+        "--summary-interval=15",
+        "-d",
+        str(model_dir),
+        "-o",
+        model_file,
+        llm_url,
+    ]
+    subprocess.run(cmd, check=True)
+    dl_seconds = round(time.time() - t0, 2)
+
+size_gb = round(model_path.stat().st_size / 1e9, 2)
+print(f"LLM ready: {model_path} | Size: {size_gb} GB | Download time: {dl_seconds} s")
+
+Path("/content/model_info.json").write_text(
+    json.dumps(
+        {
+            "model_file": model_file,
+            "model_path": str(model_path),
+            "size_gb": size_gb,
+            "download_seconds": dl_seconds,
+            "vram_total_mb": vram_mb,
+        },
+        indent=2,
+    ),
+    encoding="utf-8",
+)
+
+# 2) Auto-size chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized
+IMAGE_BASE_REPO = "Qwen/Qwen-Image-2.1"
+IMAGE_QUANT_REPO = "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized"
+IMAGE_TURBO_LORA = "chatrlabs-omni-turbo-4step-fp32.safetensors"
+
+variant_map = {
+    "nf4": "qwen-image-2.1-step90000-NF4-bnb",
+    "fp8": "qwen-image-2.1-step90000-FP8-torchao",
+    "bf16": "qwen-image-2.1-step90000-BF16",
+}
+if IMAGE_QUANT_VARIANT in variant_map:
+    image_subfolder = variant_map[IMAGE_QUANT_VARIANT]
+elif vram_mb >= 38000:
+    image_subfolder = "qwen-image-2.1-step90000-FP8-torchao"
+else:
+    image_subfolder = "qwen-image-2.1-step90000-NF4-bnb"
+
+print(f"\\nSelected Qwen-Image-2.1 transformer: {IMAGE_QUANT_REPO}/{image_subfolder}")
+print(f"Selected 4-step Turbo LoRA: {IMAGE_TURBO_LORA}")
+
+img_dl_seconds = 0.0
+if PRECACHE_IMAGE_MODEL:
+    t_img = time.time()
+    print("\\n=== Pre-caching Qwen/Qwen-Image-2.1 base text_encoder, processor & VAE (skipping base transformer) ===")
+    snapshot_download(
+        repo_id=IMAGE_BASE_REPO,
+        ignore_patterns=["transformer/*", "transformer/**"],
+    )
+    print(f"=== Pre-caching quantized transformer: {image_subfolder} ===")
+    snapshot_download(
+        repo_id=IMAGE_QUANT_REPO,
+        allow_patterns=[f"{image_subfolder}/*"],
+    )
+    print(f"=== Pre-caching 4-step Turbo LoRA: {IMAGE_TURBO_LORA} ===")
+    hf_hub_download(
+        repo_id=IMAGE_QUANT_REPO,
+        filename=IMAGE_TURBO_LORA,
+    )
+    img_dl_seconds = round(time.time() - t_img, 2)
+    print(f"Qwen-Image-2.1 cache ready in {img_dl_seconds} s")
+
+Path("/content/image_info.json").write_text(
+    json.dumps(
+        {
+            "base_repo": IMAGE_BASE_REPO,
+            "quant_repo": IMAGE_QUANT_REPO,
+            "transformer_subfolder": image_subfolder,
+            "turbo_lora": IMAGE_TURBO_LORA,
+            "variant": IMAGE_QUANT_VARIANT,
+            "precached": bool(PRECACHE_IMAGE_MODEL),
+            "download_seconds": img_dl_seconds,
+            "vram_total_mb": vram_mb,
+        },
+        indent=2,
+    ),
+    encoding="utf-8",
+)
+'''
+
+    cell3_llama = r'''
+# @title 3. Launch Private llama-server (127.0.0.1:18080) & Smoke Test
+import json
+import os
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+def pick_free_port(preferred=18080):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", preferred))
+            return preferred
+        except OSError:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+llama_env = json.loads(Path("/content/llama_env.json").read_text(encoding="utf-8"))
+model_info = json.loads(Path("/content/model_info.json").read_text(encoding="utf-8"))
+SERVER_BIN = llama_env["server_bin"]
+MODEL_PATH = model_info["model_path"]
+LOG_PATH = Path("/content/llama-server.log")
+
+subprocess.run("pkill -f llama-server || true", shell=True)
+time.sleep(1)
+
+# Always bind private loopback port 18080 (never Colab's reserved default proxy port).
+LLAMA_PORT = pick_free_port(18080)
+print(f"Using private loopback port: 127.0.0.1:{LLAMA_PORT}")
+
+vram_mb = int(model_info.get("vram_total_mb") or 0)
+if not vram_mb:
+    try:
+        vram_mb = int(
+            subprocess.check_output(
+                "nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits",
+                shell=True,
+                text=True,
+            )
+            .strip()
+            .splitlines()[0]
+            .strip()
+        )
+    except Exception:
+        vram_mb = 0
+
+if vram_mb >= 38000:
+    ctx_ladder = [131072, 65536, 32768]
+elif vram_mb >= 21000:
+    ctx_ladder = [65536, 32768, 16384]
+else:
+    ctx_ladder = [32768, 16384, 8192]
+print(f"Detected VRAM: {vram_mb} MiB -> Context window ladder: {ctx_ladder}")
+
+env = os.environ.copy()
+if llama_env.get("ld_library_path"):
+    env["LD_LIBRARY_PATH"] = llama_env["ld_library_path"]
+
+base_common = [
+    SERVER_BIN,
+    "-m",
+    MODEL_PATH,
+    "--host",
+    "127.0.0.1",
+    "--port",
+    str(LLAMA_PORT),
+    "-np",
+    "1",
+    "--load-mode",
+    "mmap",
+    "--lazy-mode",
+    "on",
+    "-fa",
+    "on",
+    "-ctk",
+    "q4_0",
+    "-ctv",
+    "q4_0",
+    "--jinja",
+    "--no-warmup",
+    "--alias",
+    "qwen4-35b-a3b-uncensored",
+]
+
+attempts = [
+    (
+        f"ple_cpu_c{ctx}",
+        ctx,
+        base_common
+        + ["-ngl", "99", "-ot", r"per_layer_token_embd\.weight=CPU", "-c", str(ctx)],
+    )
+    for ctx in ctx_ladder
+] + [
+    (f"fallback_fit_c{ctx_ladder[1]}", ctx_ladder[1], base_common + ["-ngl", "99", "--fit", "on", "-c", str(ctx_ladder[1])]),
+    (f"fallback_fit_c{ctx_ladder[-1]}", ctx_ladder[-1], base_common + ["-ngl", "99", "--fit", "on", "-c", str(ctx_ladder[-1])]),
+    ("fallback_ngl32_c8192", 8192, base_common + ["-ngl", "32", "-c", "8192"]),
+]
+
+def tail_log(n=30):
+    if not LOG_PATH.exists():
+        return ""
+    lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-n:])
+
+healthy = False
+load_seconds = None
+used_profile = None
+used_ctx_size = None
+
+for profile_name, ctx_size, cmd in attempts:
+    subprocess.run("pkill -f llama-server || true", shell=True)
+    time.sleep(1)
+    print(f"Launching llama-server [{profile_name}, ctx={ctx_size}] on 127.0.0.1:{LLAMA_PORT}...")
+    print(" ".join(cmd))
+    log_fh = open(LOG_PATH, "w", encoding="utf-8")
+    t0 = time.time()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        env=env,
+        start_new_session=True,
+    )
+
+    deadline = t0 + 600
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            print(f"[{profile_name}] Process exited early with code {proc.returncode}.")
+            print("--- Last 30 lines of /content/llama-server.log ---")
+            print(tail_log(30))
+            break
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{LLAMA_PORT}/health", timeout=2
+            ) as r:
+                if r.status == 200:
+                    load_seconds = round(time.time() - t0, 2)
+                    healthy = True
+                    used_profile = profile_name
+                    used_ctx_size = ctx_size
+                    break
+        except urllib.error.HTTPError:
+            pass
+        except Exception:
+            pass
+        time.sleep(1)
+
+    log_fh.close()
+    if healthy:
+        break
+
+if not healthy:
+    raise RuntimeError(
+        "llama-server failed to become healthy on all launch profiles. Check /content/llama-server.log."
+    )
+
+Path("/content/server_info.json").write_text(
+    json.dumps(
+        {
+            "llama_port": LLAMA_PORT,
+            "profile": used_profile,
+            "ctx_size": used_ctx_size,
+            "load_seconds": load_seconds,
+        },
+        indent=2,
+    ),
+    encoding="utf-8",
+)
+
+print(f"\nMODEL_LOAD_SECONDS={load_seconds} (profile={used_profile}, ctx_size={used_ctx_size})")
+
+print("\n=== GPU & RAM Usage ===")
+print(
+    subprocess.check_output(
+        "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv",
+        shell=True,
+        text=True,
+    ).strip()
+)
+print(subprocess.check_output("free -h", shell=True, text=True).strip())
+
+print("\n=== LLM Smoke Test ===")
+payload = json.dumps(
+    {
+        "model": "qwen4-35b-a3b-uncensored",
+        "messages": [{"role": "user", "content": "Say hello in 5 words."}],
+        "max_tokens": 64,
+        "temperature": 0.7,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+).encode("utf-8")
+req = urllib.request.Request(
+    f"http://127.0.0.1:{LLAMA_PORT}/v1/chat/completions",
+    data=payload,
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=120) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+
+reply = data["choices"][0]["message"].get("content", "")
+timings = data.get("timings", {})
+tps = timings.get("predicted_per_second")
+if not tps and timings.get("predicted_n") and timings.get("predicted_ms"):
+    tps = timings["predicted_n"] / (timings["predicted_ms"] / 1000.0)
+print(f"Reply: {reply!r}")
+print(f"Speed: {tps:.2f} tokens/sec" if tps else f"Usage: {data.get('usage')}")
+'''
+
+    # Embed gpu_bridge.py verbatim as readable multiline raw string (fallback to repr if needed).
+    if "'''" not in bridge_src and not bridge_src.endswith("\\"):
+        embedded_literal = "r'''" + bridge_src + "'''"
+    else:
+        embedded_literal = repr(bridge_src)
+
+    supervisor_src = r'''"""Lightweight auto-restart supervisor for /content/gpu_bridge.py."""
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BRIDGE_SCRIPT = Path(os.environ.get("BRIDGE_SCRIPT", "/content/gpu_bridge.py"))
+BRIDGE_LOG = Path(os.environ.get("BRIDGE_LOG", "/content/gpu_bridge.log"))
+PID_FILE = Path("/content/bridge_supervisor.pid")
+
+_stopping = False
+_child = None
+
+
+def _handle_stop(signum, _frame):
+    global _stopping
+    _stopping = True
+    if _child is not None and _child.poll() is None:
+        try:
+            _child.terminate()
+        except Exception:
+            pass
+
+
+def main():
+    global _child
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+
+    backoff = 1.5
+    while not _stopping:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(BRIDGE_LOG, "a", encoding="utf-8") as log_fh:
+            log_fh.write(f"\n[{ts}] [supervisor] Starting {BRIDGE_SCRIPT}...\n")
+            log_fh.flush()
+            _child = subprocess.Popen(
+                [sys.executable, str(BRIDGE_SCRIPT)],
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                env=os.environ.copy(),
+            )
+            rc = _child.wait()
+            ts_end = time.strftime("%Y-%m-%d %H:%M:%S")
+            log_fh.write(
+                f"[{ts_end}] [supervisor] gpu_bridge.py exited (rc={rc}).\n"
+            )
+            log_fh.flush()
+
+        if _stopping:
+            break
+        time.sleep(backoff)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+    cell4_bridge = f'''
+# @title 4. Deploy & Start Unified FastAPI GPU Bridge (127.0.0.1:18000, Supervised & Bearer-Locked)
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+GPU_BRIDGE_SRC = {embedded_literal}
+SUPERVISOR_SRC = {supervisor_src!r}
+
+bridge_script = Path("/content/gpu_bridge.py")
+bridge_script.write_text(GPU_BRIDGE_SRC, encoding="utf-8")
+print(f"Wrote {{bridge_script}} ({{len(GPU_BRIDGE_SRC)}} bytes)")
+
+supervisor_script = Path("/content/bridge_supervisor.py")
+supervisor_script.write_text(SUPERVISOR_SRC, encoding="utf-8")
+print(f"Wrote {{supervisor_script}} ({{len(SUPERVISOR_SRC)}} bytes)")
+
+auth_file = Path("/content/bridge_auth.json")
+if auth_file.exists():
+    BRIDGE_API_KEY = json.loads(auth_file.read_text(encoding="utf-8")).get("api_key", "")
+else:
+    BRIDGE_API_KEY = ""
+if not BRIDGE_API_KEY:
+    BRIDGE_API_KEY = secrets.token_urlsafe(32)
+    auth_file.write_text(json.dumps({{"api_key": BRIDGE_API_KEY}}, indent=2), encoding="utf-8")
+
+def pick_bridge_port(preferred=18000):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", preferred))
+            return preferred
+        except OSError:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+# Stop any prior supervisor, bridge, or isolated image worker cleanly.
+subprocess.run("pkill -f '/content/bridge_supervisor.py' || true", shell=True)
+subprocess.run("pkill -f '/content/gpu_bridge.py' || true", shell=True)
+time.sleep(1.5)
+
+BRIDGE_PORT = pick_bridge_port(18000)
+BRIDGE_LOG = Path("/content/gpu_bridge.log")
+BRIDGE_LOG.write_text("", encoding="utf-8")
+
+env = os.environ.copy()
+env["BRIDGE_API_KEY"] = BRIDGE_API_KEY
+env["BRIDGE_HOST"] = "127.0.0.1"
+env["BRIDGE_PORT"] = str(BRIDGE_PORT)
+env["BRIDGE_SCRIPT"] = str(bridge_script)
+env["BRIDGE_LOG"] = str(BRIDGE_LOG)
+env["PYTHONUNBUFFERED"] = "1"
+
+_sup_proc = subprocess.Popen(
+    [sys.executable, str(supervisor_script)],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    env=env,
+    start_new_session=True,
+)
+
+ready = False
+deadline = time.time() + 45
+while time.time() < deadline:
+    if _sup_proc.poll() is not None:
+        print(BRIDGE_LOG.read_text(encoding="utf-8", errors="replace")[-3000:])
+        raise RuntimeError(f"bridge_supervisor.py exited early with code {{_sup_proc.returncode}}")
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{{BRIDGE_PORT}}/api/gpu/status",
+            headers={{"Authorization": f"Bearer {{BRIDGE_API_KEY}}"}},
+        )
+        with urllib.request.urlopen(req, timeout=3) as r:
+            if r.status == 200:
+                status_payload = json.loads(r.read().decode("utf-8"))
+                ready = True
+                break
+    except Exception:
+        time.sleep(0.75)
+
+if not ready:
+    print(BRIDGE_LOG.read_text(encoding="utf-8", errors="replace")[-3000:])
+    raise RuntimeError("GPU Bridge did not become healthy within 45s.")
+
+# Verify unauthenticated requests are rejected (401/403).
+try:
+    urllib.request.urlopen(f"http://127.0.0.1:{{BRIDGE_PORT}}/api/gpu/status", timeout=3)
+    raise RuntimeError("SECURITY ERROR: unauthenticated /api/gpu/status unexpectedly succeeded!")
+except urllib.error.HTTPError as e:
+    assert e.code in (401, 403), f"Expected 401/403 without token, got {{e.code}}"
+    print(f"Auth check OK: unauthenticated request rejected with HTTP {{e.code}}")
+
+Path("/content/bridge_info.json").write_text(
+    json.dumps(
+        {{
+            "bridge_port": BRIDGE_PORT,
+            "bridge_script": str(bridge_script),
+            "supervisor_script": str(supervisor_script),
+            "log_path": str(BRIDGE_LOG),
+        }},
+        indent=2,
+    ),
+    encoding="utf-8",
+)
+print(f"Supervised GPU Bridge live at http://127.0.0.1:{{BRIDGE_PORT}}")
+print(json.dumps(status_payload, indent=2))
+'''
+
+    cell5_tunnel = r'''
+# @title 5. Start Private Cloudflared Tunnel & Print Connection Credentials
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+bridge_info = (
+    json.loads(Path("/content/bridge_info.json").read_text(encoding="utf-8"))
+    if Path("/content/bridge_info.json").exists()
+    else {}
+)
+auth_info = (
+    json.loads(Path("/content/bridge_auth.json").read_text(encoding="utf-8"))
+    if Path("/content/bridge_auth.json").exists()
+    else {}
+)
+
+BRIDGE_PORT = int(globals().get("BRIDGE_PORT") or bridge_info.get("bridge_port", 18000))
+BRIDGE_API_KEY = globals().get("BRIDGE_API_KEY") or auth_info.get("api_key", "")
+if not BRIDGE_API_KEY:
+    raise RuntimeError("BRIDGE_API_KEY not found. Run Cell 4 first.")
+
+def _check_local_bridge(port: int, api_key: str) -> bool:
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/gpu/status",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+# Ensure gpu_bridge.py is actually running before starting cloudflared!
+if not _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
+    print(f"GPU Bridge not responding on 127.0.0.1:{BRIDGE_PORT}; auto-starting...")
+    bridge_script = Path(bridge_info.get("bridge_script", "/content/gpu_bridge.py"))
+    supervisor_script = Path(bridge_info.get("supervisor_script", "/content/bridge_supervisor.py"))
+    bridge_log = Path(bridge_info.get("log_path", "/content/gpu_bridge.log"))
+    if not bridge_script.exists():
+        raise RuntimeError("Missing /content/gpu_bridge.py. Please run Cell 4 first.")
+
+    subprocess.run("pkill -f '/content/bridge_supervisor.py' || true", shell=True)
+    subprocess.run("pkill -f '/content/gpu_bridge.py' || true", shell=True)
+    time.sleep(1.0)
+
+    env = os.environ.copy()
+    env["BRIDGE_API_KEY"] = BRIDGE_API_KEY
+    env["BRIDGE_HOST"] = "127.0.0.1"
+    env["BRIDGE_PORT"] = str(BRIDGE_PORT)
+    env["BRIDGE_SCRIPT"] = str(bridge_script)
+    env["BRIDGE_LOG"] = str(bridge_log)
+    env["PYTHONUNBUFFERED"] = "1"
+
+    target_script = supervisor_script if supervisor_script.exists() else bridge_script
+    subprocess.Popen(
+        [sys.executable, str(target_script)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+    )
+
+    deadline = time.time() + 45
+    restarted_ok = False
+    while time.time() < deadline:
+        if _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
+            restarted_ok = True
+            break
+        time.sleep(0.75)
+    if not restarted_ok:
+        log_tail = (
+            bridge_log.read_text(encoding="utf-8", errors="replace")[-2000:]
+            if bridge_log.exists()
+            else ""
+        )
+        raise RuntimeError(
+            f"Auto-starting GPU Bridge on 127.0.0.1:{BRIDGE_PORT} failed. Log tail:\n{log_tail}"
+        )
+    print(f"GPU Bridge auto-started and healthy on http://127.0.0.1:{BRIDGE_PORT}")
+else:
+    print(f"Local GPU Bridge verified healthy on http://127.0.0.1:{BRIDGE_PORT}")
+
+cf = Path("/usr/local/bin/cloudflared")
+if not cf.exists():
+    subprocess.run(
+        [
+            "curl",
+            "-fsSL",
+            "-o",
+            str(cf),
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+        ],
+        check=True,
+    )
+    os.chmod(cf, 0o755)
+
+subprocess.run("pkill -f cloudflared || true", shell=True)
+time.sleep(1)
+
+_cf_proc = subprocess.Popen(
+    [str(cf), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{BRIDGE_PORT}"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+
+tunnel_url = None
+t_start = time.time()
+assert _cf_proc.stdout is not None
+for line in _cf_proc.stdout:
+    m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+    if m:
+        tunnel_url = m.group(0)
+        break
+    if time.time() - t_start > 45:
+        break
+
+# Drain cloudflared output in a daemon thread so the tunnel never stalls.
+threading.Thread(target=lambda: [None for _ in _cf_proc.stdout], daemon=True).start()
+
+if not tunnel_url:
+    raise RuntimeError("Could not acquire a Cloudflare quick tunnel URL.")
+
+# Brief verification over the live tunnel (allows DNS propagation).
+tunnel_verified = False
+for _ in range(10):
+    try:
+        req = urllib.request.Request(
+            f"{tunnel_url}/api/gpu/status",
+            headers={"Authorization": f"Bearer {BRIDGE_API_KEY}"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as r:
+            if r.status == 200:
+                tunnel_verified = True
+                break
+    except Exception:
+        time.sleep(2)
+
+bar = "=" * 72
+print(bar)
+print("  QWEN HARNESS — COLAB GPU BRIDGE READY (BEARER TOKEN PROTECTED)")
+print(bar)
+print(f"Connection URL : {tunnel_url}")
+print(f"Bearer Token   : {BRIDGE_API_KEY}")
+print(f"Tunnel Status  : {'Verified Online' if tunnel_verified else 'Starting (DNS propagating)'}")
+print(bar)
+print("Paste the Connection URL and Bearer Token into your local Qwen Harness")
+print("(http://127.0.0.1:4173 -> Compute tab), or copy the JSON below:")
+print(
+    json.dumps(
+        {
+            "colab_base_url": tunnel_url,
+            "colab_api_key": BRIDGE_API_KEY,
+        },
+        indent=2,
+    )
+)
+print(bar)
+print("Keep this Colab tab open while using your local harness.")
+'''
+
+    cell6_harness = r'''
+# @title 6. (Option B — Phone & GitHub Pages) Start Full Harness Backend on Colab + Magic Link
+GITHUB_REPO_URL = ""  # @param {type:"string"}
+GITHUB_PAGES_URL = ""  # @param {type:"string"}
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+repo_dir = Path("/content/qwen-harness")
+if GITHUB_REPO_URL.strip():
+    if (repo_dir / ".git").exists():
+        print("Updating existing repo at /content/qwen-harness...")
+        subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=False)
+    else:
+        print(f"Cloning {GITHUB_REPO_URL.strip()}...")
+        subprocess.run(["git", "clone", "--depth", "1", GITHUB_REPO_URL.strip(), str(repo_dir)], check=True)
+elif not (repo_dir / "backend" / "server.py").exists():
+    raise RuntimeError(
+        "Set GITHUB_REPO_URL to your GitHub repo URL (e.g. https://github.com/<user>/qwen-harness.git) "
+        "or upload the repo to /content/qwen-harness first."
+    )
+
+# Install lightweight harness backend dependencies without touching torch/CUDA.
+subprocess.run(
+    [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "-q",
+        "fastapi",
+        "uvicorn",
+        "httpx",
+        "pydantic",
+        "pillow",
+        "python-multipart",
+        "ddgs",
+    ],
+    check=False,
+)
+
+bridge_info = (
+    json.loads(Path("/content/bridge_info.json").read_text(encoding="utf-8"))
+    if Path("/content/bridge_info.json").exists()
+    else {}
+)
+auth_info = (
+    json.loads(Path("/content/bridge_auth.json").read_text(encoding="utf-8"))
+    if Path("/content/bridge_auth.json").exists()
+    else {}
+)
+BRIDGE_PORT = int(globals().get("BRIDGE_PORT") or bridge_info.get("bridge_port", 18000))
+BRIDGE_API_KEY = globals().get("BRIDGE_API_KEY") or auth_info.get("api_key", "")
+if not BRIDGE_API_KEY:
+    raise RuntimeError("BRIDGE_API_KEY not found. Run Cell 4 first.")
+
+data_dir = Path("/content/harness_data")
+data_dir.mkdir(parents=True, exist_ok=True)
+drive_ws = Path("/content/drive/MyDrive/qwen-harness-workspace")
+ws_dir = drive_ws if Path("/content/drive/MyDrive").exists() else Path("/content/harness_workspace")
+ws_dir.mkdir(parents=True, exist_ok=True)
+
+cfg_path = data_dir / "config.json"
+existing_cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+existing_cfg.update(
+    {
+        "colab_base_url": f"http://127.0.0.1:{BRIDGE_PORT}",
+        "colab_api_key": BRIDGE_API_KEY,
+        "active_workspace_path": str(ws_dir),
+    }
+)
+cfg_path.write_text(json.dumps(existing_cfg, indent=2), encoding="utf-8")
+
+HARNESS_PORT = 18100
+subprocess.run("pkill -f 'uvicorn backend.server:app.*18100' || true", shell=True)
+subprocess.run("pkill -f 'cloudflared.*18100' || true", shell=True)
+time.sleep(1.0)
+
+env = os.environ.copy()
+env["QWEN_HARNESS_ACCESS_TOKEN"] = BRIDGE_API_KEY
+env["QWEN_HARNESS_CONFIG_PATH"] = str(cfg_path)
+env["QWEN_HARNESS_DB_PATH"] = str(data_dir / "harness.db")
+env["QWEN_HARNESS_MCP_CONFIG_PATH"] = str(data_dir / "mcp_servers.json")
+env["QWEN_HARNESS_WORKSPACE"] = str(ws_dir)
+env["QWEN_HARNESS_CONNECT_MCP"] = "0"
+env["PYTHONUNBUFFERED"] = "1"
+
+harness_log = Path("/content/harness_server.log")
+harness_log_fh = open(harness_log, "w", encoding="utf-8")
+subprocess.Popen(
+    [
+        sys.executable,
+        "-m",
+        "uvicorn",
+        "backend.server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(HARNESS_PORT),
+    ],
+    cwd=str(repo_dir),
+    env=env,
+    stdout=harness_log_fh,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+)
+
+ready = False
+deadline = time.time() + 45
+while time.time() < deadline:
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{HARNESS_PORT}/api/health",
+            headers={"Authorization": f"Bearer {BRIDGE_API_KEY}"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as r:
+            if r.status == 200:
+                ready = True
+                break
+    except Exception:
+        time.sleep(0.75)
+
+if not ready:
+    print(harness_log.read_text(encoding="utf-8", errors="replace")[-3000:])
+    raise RuntimeError("Full Harness backend did not start within 45s.")
+
+# Verify unauthenticated requests are rejected (401).
+try:
+    urllib.request.urlopen(f"http://127.0.0.1:{HARNESS_PORT}/api/health", timeout=3)
+    raise RuntimeError("SECURITY ERROR: unauthenticated /api/health succeeded!")
+except urllib.error.HTTPError as e:
+    assert e.code == 401, f"Expected 401 without token, got {e.code}"
+    print("Harness Auth OK: unauthenticated request rejected with HTTP 401")
+
+# Start dedicated cloudflared tunnel for the full harness backend.
+cf_bin = "/usr/local/bin/cloudflared"
+if not Path(cf_bin).exists():
+    cf_bin = "cloudflared"
+cf_log = Path("/content/harness_tunnel.log")
+cf_log_fh = open(cf_log, "w", encoding="utf-8")
+subprocess.Popen(
+    [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{HARNESS_PORT}"],
+    stdout=cf_log_fh,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+)
+
+harness_tunnel_url = ""
+url_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+deadline = time.time() + 45
+while time.time() < deadline:
+    txt = cf_log.read_text(encoding="utf-8", errors="replace")
+    m = url_re.search(txt)
+    if m:
+        harness_tunnel_url = m.group(0)
+        break
+    time.sleep(1.0)
+
+if not harness_tunnel_url:
+    print(cf_log.read_text(encoding="utf-8", errors="replace")[-2000:])
+    raise RuntimeError("Failed to obtain trycloudflare.com URL for Full Harness.")
+
+pages_base = GITHUB_PAGES_URL.strip().rstrip("/")
+if pages_base:
+    pages_base += "/"
+full_hash = urllib.parse.urlencode({"backend": harness_tunnel_url, "token": BRIDGE_API_KEY, "ui": "full"})
+simple_hash = urllib.parse.urlencode({"backend": harness_tunnel_url, "token": BRIDGE_API_KEY, "ui": "simple"})
+
+bar = "=" * 72
+print(bar)
+print("  QWEN HARNESS — FULL MOBILE & WEB HARNESS READY (OPTION B)")
+print(bar)
+print(f"Harness Backend URL : {harness_tunnel_url}")
+print(f"Access Token        : {BRIDGE_API_KEY}")
+print(f"Workspace           : {ws_dir}")
+if pages_base:
+    print(bar)
+    print(f"1-Tap Phone Link (Simple Mode):\n  {pages_base}#{simple_hash}")
+    print(f"\n1-Tap Phone Link (Full Harness Mode):\n  {pages_base}#{full_hash}")
+    try:
+        import qrcode
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(f"{pages_base}#{simple_hash}")
+        qr.print_ascii(invert=True)
+    except Exception:
+        pass
+else:
+    print(bar)
+    print("Tip: Set GITHUB_PAGES_URL above to print a 1-tap Magic Link for your phone.")
+print(bar)
+'''
+
+    notebook = {
+        "nbformat": 4,
+        "nbformat_minor": 0,
+        "metadata": {
+            "colab": {
+                "provenance": [],
+                "gpuType": "L4",
+            },
+            "kernelspec": {
+                "name": "python3",
+                "display_name": "Python 3",
+            },
+            "language_info": {
+                "name": "python",
+            },
+            "accelerator": "GPU",
+        },
+        "cells": [
+            _md_cell(cell0_md),
+            _code_cell(cell1_setup),
+            _code_cell(cell2_download),
+            _code_cell(cell3_llama),
+            _code_cell(cell4_bridge),
+            _code_cell(cell5_tunnel),
+            _code_cell(cell6_harness),
+        ],
+    }
+    return notebook
+
+
+def validate_notebook(nb: dict) -> None:
+    assert nb.get("nbformat") == 4, "Notebook must be nbformat 4"
+    assert nb.get("metadata", {}).get("colab", {}).get("gpuType") == "L4"
+    assert nb.get("metadata", {}).get("accelerator") == "GPU"
+
+    all_code_parts: list[str] = []
+    code_cells = 0
+    for idx, cell in enumerate(nb.get("cells", [])):
+        src = "".join(cell.get("source", []))
+        if cell.get("cell_type") == "code":
+            code_cells += 1
+            tree = ast.parse(src, filename=f"cell_{idx}")
+            all_code_parts.append(src)
+            # Ensure no cell binds Colab's reserved default port (bare 8080).
+            if re.search(r"(?<!\d)8080(?!\d)", src):
+                raise AssertionError(f"Cell {idx} references forbidden port 8080!")
+            # Verify embedded GPU_BRIDGE_SRC and SUPERVISOR_SRC parse cleanly as valid Python.
+            for node in tree.body:
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                ):
+                    target_name = node.targets[0].id
+                    if target_name == "GPU_BRIDGE_SRC":
+                        embedded_src = node.value.value
+                        ast.parse(embedded_src, filename="embedded_gpu_bridge.py")
+                        disk_src = BRIDGE_PATH.read_text(encoding="utf-8")
+                        if embedded_src != disk_src:
+                            raise AssertionError("Embedded GPU_BRIDGE_SRC differs from colab/gpu_bridge.py!")
+                    elif target_name == "SUPERVISOR_SRC":
+                        ast.parse(node.value.value, filename="embedded_bridge_supervisor.py")
+
+    combined = "\n".join(all_code_parts)
+    required_markers = [
+        "b13005",
+        "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+        "Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf",
+        "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf",
+        "per_layer_token_embd",
+        "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+        "Qwen/Qwen-Image-2.1",
+        "qwen-image-2.1-step90000-NF4-bnb",
+        "qwen-image-2.1-step90000-FP8-torchao",
+        "chatrlabs-omni-turbo-4step-fp32.safetensors",
+        "QwenImage21Pipeline",
+        "QwenImage21Transformer2DModel",
+        "hmac.compare_digest",
+        "/api/gpu/status",
+        "/api/gpu/mode",
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/images/generations",
+        "/v1/images/edits",
+        "/v1/images/jobs",
+        "should_quantize_text_encoder",
+        "IsolatedImageWorker",
+        "bridge_supervisor.py",
+        "_check_local_bridge",
+        "select_llm_ctx_ladder",
+        "llm_ctx_size",
+        "q4_0",
+        "131072",
+        "65536",
+        "32768",
+        "enable_slicing",
+        "T4_OOM_CLEAN_MESSAGE",
+        "cloudflared",
+        "18080",
+        "18000",
+        "18100",
+        "QWEN_HARNESS_ACCESS_TOKEN",
+    ]
+    missing = [m for m in required_markers if m not in combined]
+    if missing:
+        raise AssertionError(f"Notebook missing required markers: {missing}")
+
+    print(
+        f"Validated {code_cells} code cells (nbformat 4, L4 GPU, AST OK, zero port-8080 bindings, all {len(required_markers)} markers present)."
+    )
+
+
+def main() -> int:
+    nb = build_notebook()
+    validate_notebook(nb)
+    OUTPUT_IPYNB.write_text(json.dumps(nb, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Wrote {OUTPUT_IPYNB} ({OUTPUT_IPYNB.stat().st_size:,} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

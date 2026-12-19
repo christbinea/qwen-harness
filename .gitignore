@@ -1,0 +1,22 @@
+# Secrets, local state & runtime data (NEVER commit tokens or DB)
+data/
+workspace/
+.env
+.env.*
+*.log
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Node / Vite
+frontend/node_modules/
+frontend/dist/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
