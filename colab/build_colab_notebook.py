@@ -248,16 +248,19 @@ Path("/content/llama_env.json").write_text(
 print(f"\\nSaved /content/llama_env.json (mode={setup_mode})")
 '''
 
-    cell2_download = '''
+    cell2_download = r'''
 # @title 2. Download Qwen4-35B-A3B-Uncensored-GGUF & Pre-Cache Qwen-Image-2.1-Uncensored-Omni
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
 IMAGE_QUANT_VARIANT = "auto"  # @param ["auto", "nf4", "fp8", "bf16"]
 PRECACHE_IMAGE_MODEL = True  # @param {type:"boolean"}
+
+LLM_REPO = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
 
 vram_mb = int(
     subprocess.check_output(
@@ -278,49 +281,83 @@ elif vram_mb >= 21000:
 else:
     model_file = "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf"
 
+def resolve_gguf_shards(repo_id: str, base_filename: str):
+    """Resolve either a single GGUF file or multi-part split shards (e.g. -00001-of-00002.gguf)."""
+    stem = base_filename[:-5] if base_filename.endswith(".gguf") else base_filename
+    shard_re = re.compile(rf"^{re.escape(stem)}-\d{{5}}-of-\d{{5}}\.gguf$")
+    try:
+        top_files = [f for f in HfApi().list_repo_files(repo_id) if "/" not in f and f.endswith(".gguf")]
+        if base_filename in top_files:
+            return [base_filename]
+        shards = sorted(f for f in top_files if shard_re.match(f))
+        if shards:
+            return shards
+    except Exception as exc:
+        print(f"Warning: could not list repo files on {repo_id} ({exc}); assuming 2-part split.")
+    return [f"{stem}-00001-of-00002.gguf", f"{stem}-00002-of-00002.gguf"]
+
 model_dir = Path("/content/models")
 model_dir.mkdir(parents=True, exist_ok=True)
-model_path = model_dir / model_file
-llm_url = f"https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/{model_file}"
+shard_files = resolve_gguf_shards(LLM_REPO, model_file)
 
 print(f"Detected GPU VRAM: {vram_mb} MiB -> Selected LLM quant: {model_file}")
+print(f"Resolved GGUF file(s) ({len(shard_files)}): {shard_files}")
 
 t0 = time.time()
-if (
-    model_path.exists()
-    and model_path.stat().st_size > 1_000_000_000
-    and not (model_dir / f"{model_file}.aria2").exists()
-):
-    dl_seconds = 0.0
-    print(f"LLM already downloaded: {model_path} ({model_path.stat().st_size / 1e9:.2f} GB)")
-else:
-    cmd = [
-        "aria2c",
-        "-x",
-        "16",
-        "-s",
-        "16",
-        "-k",
-        "1M",
-        "--file-allocation=none",
-        "--continue=true",
-        "--summary-interval=15",
-        "-d",
-        str(model_dir),
-        "-o",
-        model_file,
-        llm_url,
-    ]
-    subprocess.run(cmd, check=True)
-    dl_seconds = round(time.time() - t0, 2)
+total_bytes = 0
+any_downloaded = False
+for shard in shard_files:
+    shard_path = model_dir / shard
+    shard_url = f"https://huggingface.co/{LLM_REPO}/resolve/main/{shard}"
+    if (
+        shard_path.exists()
+        and shard_path.stat().st_size > 500_000_000
+        and not (model_dir / f"{shard}.aria2").exists()
+    ):
+        print(f"Shard already downloaded: {shard_path} ({shard_path.stat().st_size / 1e9:.2f} GB)")
+    else:
+        any_downloaded = True
+        print(f"Downloading {shard}...")
+        cmd = [
+            "aria2c",
+            "-x",
+            "16",
+            "-s",
+            "16",
+            "-k",
+            "1M",
+            "--file-allocation=none",
+            "--continue=true",
+            "--max-tries=5",
+            "--retry-wait=3",
+            "--summary-interval=15",
+            "-d",
+            str(model_dir),
+            "-o",
+            shard,
+            shard_url,
+        ]
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            print(f"aria2c exited with {res.returncode} for {shard}; falling back to hf_hub_download...")
+            hf_hub_download(
+                repo_id=LLM_REPO,
+                filename=shard,
+                local_dir=str(model_dir),
+            )
+    total_bytes += shard_path.stat().st_size
 
-size_gb = round(model_path.stat().st_size / 1e9, 2)
-print(f"LLM ready: {model_path} | Size: {size_gb} GB | Download time: {dl_seconds} s")
+dl_seconds = round(time.time() - t0, 2) if any_downloaded else 0.0
+primary_file = shard_files[0]
+model_path = model_dir / primary_file
+size_gb = round(total_bytes / 1e9, 2)
+print(f"LLM ready: {model_path} ({len(shard_files)} file(s)) | Total size: {size_gb} GB | Download time: {dl_seconds} s")
 
 Path("/content/model_info.json").write_text(
     json.dumps(
         {
-            "model_file": model_file,
+            "model_file": primary_file,
+            "model_files": shard_files,
             "model_path": str(model_path),
             "size_gb": size_gb,
             "download_seconds": dl_seconds,
@@ -348,13 +385,13 @@ elif vram_mb >= 38000:
 else:
     image_subfolder = "qwen-image-2.1-step90000-NF4-bnb"
 
-print(f"\\nSelected Qwen-Image-2.1 transformer: {IMAGE_QUANT_REPO}/{image_subfolder}")
+print(f"\nSelected Qwen-Image-2.1 transformer: {IMAGE_QUANT_REPO}/{image_subfolder}")
 print(f"Selected 4-step Turbo LoRA: {IMAGE_TURBO_LORA}")
 
 img_dl_seconds = 0.0
 if PRECACHE_IMAGE_MODEL:
     t_img = time.time()
-    print("\\n=== Pre-caching Qwen/Qwen-Image-2.1 base text_encoder, processor & VAE (skipping base transformer) ===")
+    print("\n=== Pre-caching Qwen/Qwen-Image-2.1 base text_encoder, processor & VAE (skipping base transformer) ===")
     snapshot_download(
         repo_id=IMAGE_BASE_REPO,
         ignore_patterns=["transformer/*", "transformer/**"],

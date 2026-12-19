@@ -829,4 +829,28 @@ def test_t4_low_vram_te_offload_vae_slicing_clamp_and_oom_retry(
     assert len(state["pipe_call_sizes"]) == 2
 
 
+def test_cell2_supports_split_gguf_shards() -> None:
+    """Verify Cell 2 resolves split GGUF shards (-00001-of-00002.gguf) and writes model_files."""
+    nb = _load_notebook()
+    code_cells = [
+        "".join(c["source"]) if isinstance(c["source"], list) else str(c["source"])
+        for c in nb["cells"]
+        if c.get("cell_type") == "code"
+    ]
+    assert len(code_cells) >= 2
+    cell2 = code_cells[1]
+    ast.parse(_clean_cell_source_for_ast(cell2), filename="cell_2_download")
+
+    for marker in (
+        "resolve_gguf_shards",
+        "list_repo_files",
+        "-00001-of-00002.gguf",
+        "-00002-of-00002.gguf",
+        "hf_hub_download",
+        '"model_files"',
+        '"model_path"',
+    ):
+        assert marker in cell2, f"Cell 2 missing split-GGUF marker: {marker}"
+
+
 
