@@ -82,12 +82,20 @@ import { ToastHost, type ToastItem } from './components/ToastHost';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { collectHtmlFiles } from './utils';
 
+// Consume Magic Link hash synchronously before React state initializes
+// so App and ComputeView read the updated localStorage values on first render.
+const INITIAL_MAGIC =
+  typeof window !== 'undefined' ? consumeMagicConnectHash() : { connected: false as boolean };
+
 export function App() {
   // Layout & shell state
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false,
   );
   const [uiExperience, setUiExperience] = useState<UiExperience>(() => {
+    if (INITIAL_MAGIC.uiMode === 'simple' || INITIAL_MAGIC.uiMode === 'full') {
+      return INITIAL_MAGIC.uiMode;
+    }
     try {
       const saved = localStorage.getItem('qwen-harness-ui-mode');
       if (saved === 'simple' || saved === 'full') return saved;
@@ -97,7 +105,8 @@ export function App() {
     return typeof window !== 'undefined' && window.innerWidth < 768 ? 'simple' : 'full';
   });
   const [mode, setMode] = useState<WorkbenchMode>(() => {
-    if (isHostedStaticOrigin() && !getRemoteBackendConfig().url && !window.location.hash.includes('backend=')) {
+    if (INITIAL_MAGIC.connected) return 'harness';
+    if (isHostedStaticOrigin() && !getRemoteBackendConfig().url) {
       return 'compute';
     }
     return 'harness';
@@ -464,17 +473,26 @@ export function App() {
     refreshSkillsAndRules,
   ]);
 
-  // Initial load + Magic Connect hash parsing (#backend=...&token=...&ui=...)
+  // Initial load + Magic Connect hashchange listener (#backend=...&token=...&ui=...)
   useEffect(() => {
-    const magic = consumeMagicConnectHash();
-    if (magic.uiMode) {
-      setUiExperience(magic.uiMode);
-    }
-    if (magic.connected) {
+    if (INITIAL_MAGIC.connected) {
       addToast('Connected to remote Colab Harness');
-      setMode('harness');
     }
     void hydrateAll();
+
+    const onHashChange = () => {
+      const magic = consumeMagicConnectHash();
+      if (magic.uiMode) {
+        setUiExperience(magic.uiMode);
+      }
+      if (magic.connected) {
+        addToast('Connected to remote Colab Harness');
+        setMode('harness');
+        void hydrateAll();
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
   }, [addToast, hydrateAll]);
 
   // Periodic GPU telemetry refresh

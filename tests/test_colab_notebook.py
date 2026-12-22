@@ -950,5 +950,64 @@ def test_cell7_wheel_matcher_respects_torch_boundary() -> None:
     assert urls[6] not in matched_210
 
 
+def test_harness_cors_wraps_auth_errors_and_cell6_hardened(tmp_path: Path) -> None:
+    """Ensure CORSMiddleware is outermost (covers 401/OPTIONS/200) and Cell 6 verifies live CORS."""
+    from fastapi.testclient import TestClient
+    from backend.server import create_app
+
+    app = create_app(
+        config_path=tmp_path / "config.json",
+        db_path=tmp_path / "harness.db",
+        mcp_config_path=tmp_path / "mcp.json",
+        workspace_root=tmp_path / "ws",
+        connect_mcp_on_startup=False,
+        enable_scheduler=False,
+        access_token="cors-test-secret",
+    )
+    origin = "https://christbinea.github.io"
+    with TestClient(app) as client:
+        r_opt = client.options(
+            "/api/health",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization",
+            },
+        )
+        assert r_opt.status_code == 200
+        assert r_opt.headers.get("access-control-allow-origin") == "*"
+
+        r_401 = client.get("/api/health", headers={"Origin": origin})
+        assert r_401.status_code == 401
+        assert r_401.headers.get("access-control-allow-origin") == "*"
+
+        r_200 = client.get(
+            "/api/health",
+            headers={"Origin": origin, "Authorization": "Bearer cors-test-secret"},
+        )
+        assert r_200.status_code == 200
+        assert r_200.headers.get("access-control-allow-origin") == "*"
+
+    nb = _load_notebook()
+    code_cells = [
+        "".join(c["source"]) if isinstance(c["source"], list) else str(c["source"])
+        for c in nb["cells"]
+        if c.get("cell_type") == "code"
+    ]
+    cell6 = code_cells[5]
+    ast.parse(_clean_cell_source_for_ast(cell6), filename="cell_6_harness")
+    for marker in (
+        "cloudflared-linux-amd64",
+        "--protocol",
+        "http2",
+        "access-control-allow-origin",
+        "beautifulsoup4",
+        "qrcode",
+        "_check_local_bridge",
+    ):
+        assert marker in cell6, f"Cell 6 missing reliability marker: {marker}"
+
+
+
 
 

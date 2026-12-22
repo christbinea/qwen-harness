@@ -121,25 +121,115 @@ function getAuthHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+export function normalizeRemoteBackendInput(
+  rawUrl: string,
+  rawToken: string,
+): { url: string; token: string } {
+  let cleanUrl = rawUrl.trim();
+  let cleanToken = rawToken.trim();
+
+  // Support pasting a full 1-Tap GitHub Pages Magic Link (#backend=...&token=...)
+  if (cleanUrl.includes('#') && cleanUrl.includes('backend=')) {
+    const hashPart = cleanUrl.split('#').slice(1).join('#');
+    const params = new URLSearchParams(hashPart);
+    const extractedBackend = (params.get('backend') || '').trim();
+    const extractedToken = (params.get('token') || '').trim();
+    if (extractedBackend) {
+      cleanUrl = extractedBackend;
+      if (extractedToken && !cleanToken) {
+        cleanToken = extractedToken;
+      }
+    }
+  }
+
+  if (cleanUrl && !/^https?:\/\//i.test(cleanUrl)) {
+    cleanUrl = `https://${cleanUrl}`;
+  }
+  cleanUrl = cleanUrl
+    .replace(/\/api\/(health|gpu\/status)\/?$/i, '')
+    .replace(/\/+$/, '');
+
+  return { url: cleanUrl, token: cleanToken };
+}
+
 export async function testBackendConnection(
   url: string,
   token: string,
-): Promise<{ ok: boolean; version?: string; workspace?: string; error?: string }> {
-  const cleanUrl = url.trim().replace(/\/+$/, '');
-  const cleanToken = token.trim();
+): Promise<{
+  ok: boolean;
+  version?: string;
+  workspace?: string;
+  error?: string;
+  normalizedUrl: string;
+  normalizedToken: string;
+}> {
+  const { url: cleanUrl, token: cleanToken } = normalizeRemoteBackendInput(url, token);
   const target = `${cleanUrl}/api/health`;
-  try {
-    const res = await fetch(target, {
-      headers: cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {},
-    });
-    if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status} — check URL and access token` };
+  const headers: Record<string, string> = cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {};
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(target, {
+        headers,
+        mode: 'cors',
+        cache: 'no-store',
+      });
+      if (res.status === 404) {
+        try {
+          const bridgeRes = await fetch(`${cleanUrl}/api/gpu/status`, {
+            headers,
+            mode: 'cors',
+            cache: 'no-store',
+          });
+          if (bridgeRes.status === 200 || bridgeRes.status === 401 || bridgeRes.status === 403) {
+            return {
+              ok: false,
+              normalizedUrl: cleanUrl,
+              normalizedToken: cleanToken,
+              error:
+                'That URL looks like Colab Cell 5 (GPU Bridge on port 18000), not Cell 6 (Full Harness on port 18100). Copy the Harness Backend URL or 1-Tap Magic Link from Cell 6.',
+            };
+          }
+        } catch {
+          // Fall through to HTTP 404 error below
+        }
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          normalizedUrl: cleanUrl,
+          normalizedToken: cleanToken,
+          error: `HTTP ${res.status} — check URL and access token`,
+        };
+      }
+      const data = (await res.json()) as { ok?: boolean; version?: string; workspace?: string };
+      return {
+        ok: Boolean(data.ok),
+        version: data.version,
+        workspace: data.workspace,
+        normalizedUrl: cleanUrl,
+        normalizedToken: cleanToken,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
     }
-    const data = (await res.json()) as { ok?: boolean; version?: string; workspace?: string };
-    return { ok: Boolean(data.ok), version: data.version, workspace: data.workspace };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Unable to reach backend' };
   }
+
+  const rawMsg = lastErr instanceof Error ? lastErr.message : '';
+  return {
+    ok: false,
+    normalizedUrl: cleanUrl,
+    normalizedToken: cleanToken,
+    error:
+      `Failed to fetch — could not reach ${cleanUrl}. ` +
+      'Make sure Colab Cell 6 is still running (re-run Cell 6 for a fresh link), ' +
+      'wait 5 seconds for Cloudflare DNS, or if your ISP blocks trycloudflare.com switch DNS to 1.1.1.1 / Cloudflare WARP.' +
+      (rawMsg && rawMsg.toLowerCase() !== 'failed to fetch' ? ` (${rawMsg})` : ''),
+  };
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {

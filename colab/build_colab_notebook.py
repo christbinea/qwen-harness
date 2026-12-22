@@ -925,7 +925,7 @@ if not cf.exists():
     )
     os.chmod(cf, 0o755)
 
-subprocess.run("pkill -f cloudflared || true", shell=True)
+subprocess.run(f"pkill -f 'cloudflared.*127\\.0\\.0\\.1:{BRIDGE_PORT}' || true", shell=True)
 time.sleep(1)
 
 _cf_proc = subprocess.Popen(
@@ -1000,7 +1000,6 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1011,7 +1010,14 @@ repo_dir = Path("/content/qwen-harness")
 if GITHUB_REPO_URL.strip():
     if (repo_dir / ".git").exists():
         print("Updating existing repo at /content/qwen-harness...")
-        subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=False)
+        fetch_rc = subprocess.run(
+            ["git", "-C", str(repo_dir), "fetch", "origin", "main", "--depth", "1"],
+            check=False,
+        ).returncode
+        if fetch_rc == 0:
+            subprocess.run(["git", "-C", str(repo_dir), "reset", "--hard", "origin/main"], check=False)
+        else:
+            subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=False)
     else:
         print(f"Cloning {GITHUB_REPO_URL.strip()}...")
         subprocess.run(["git", "clone", "--depth", "1", GITHUB_REPO_URL.strip(), str(repo_dir)], check=True)
@@ -1036,6 +1042,8 @@ subprocess.run(
         "pillow",
         "python-multipart",
         "ddgs",
+        "beautifulsoup4",
+        "qrcode",
     ],
     check=False,
 )
@@ -1054,6 +1062,50 @@ BRIDGE_PORT = int(globals().get("BRIDGE_PORT") or bridge_info.get("bridge_port",
 BRIDGE_API_KEY = globals().get("BRIDGE_API_KEY") or auth_info.get("api_key", "")
 if not BRIDGE_API_KEY:
     raise RuntimeError("BRIDGE_API_KEY not found. Run Cell 4 first.")
+
+def _check_local_bridge(port: int, api_key: str) -> bool:
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/gpu/status",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+# Ensure local GPU Bridge (port 18000) is alive before booting Full Harness.
+if not _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
+    print(f"GPU Bridge not responding on 127.0.0.1:{BRIDGE_PORT}; auto-starting...")
+    bridge_script = Path(bridge_info.get("bridge_script", "/content/gpu_bridge.py"))
+    supervisor_script = Path(bridge_info.get("supervisor_script", "/content/bridge_supervisor.py"))
+    bridge_log = Path(bridge_info.get("log_path", "/content/gpu_bridge.log"))
+    if bridge_script.exists():
+        b_env = os.environ.copy()
+        b_env["BRIDGE_API_KEY"] = BRIDGE_API_KEY
+        b_env["BRIDGE_HOST"] = "127.0.0.1"
+        b_env["BRIDGE_PORT"] = str(BRIDGE_PORT)
+        b_env["BRIDGE_SCRIPT"] = str(bridge_script)
+        b_env["BRIDGE_LOG"] = str(bridge_log)
+        b_env["PYTHONUNBUFFERED"] = "1"
+        target_script = supervisor_script if supervisor_script.exists() else bridge_script
+        subprocess.Popen(
+            [sys.executable, str(target_script)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=b_env,
+            start_new_session=True,
+        )
+        b_deadline = time.time() + 45
+        while time.time() < b_deadline:
+            if _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
+                print(f"GPU Bridge auto-started on http://127.0.0.1:{BRIDGE_PORT}")
+                break
+            time.sleep(0.75)
+        else:
+            print(f"[WARN] GPU Bridge did not come up within 45s; continuing with Full Harness boot.")
+    else:
+        print("[WARN] /content/gpu_bridge.py not found; run Cell 4 so GPU endpoints work.")
 
 data_dir = Path("/content/harness_data")
 data_dir.mkdir(parents=True, exist_ok=True)
@@ -1074,7 +1126,7 @@ cfg_path.write_text(json.dumps(existing_cfg, indent=2), encoding="utf-8")
 
 HARNESS_PORT = 18100
 subprocess.run("pkill -f 'uvicorn backend.server:app.*18100' || true", shell=True)
-subprocess.run("pkill -f 'cloudflared.*18100' || true", shell=True)
+subprocess.run(f"pkill -f 'cloudflared.*127\\.0\\.0\\.1:{HARNESS_PORT}' || true", shell=True)
 time.sleep(1.0)
 
 env = os.environ.copy()
@@ -1133,33 +1185,110 @@ except urllib.error.HTTPError as e:
     assert e.code == 401, f"Expected 401 without token, got {e.code}"
     print("Harness Auth OK: unauthenticated request rejected with HTTP 401")
 
-# Start dedicated cloudflared tunnel for the full harness backend.
-cf_bin = "/usr/local/bin/cloudflared"
-if not Path(cf_bin).exists():
-    cf_bin = "cloudflared"
-cf_log = Path("/content/harness_tunnel.log")
-cf_log_fh = open(cf_log, "w", encoding="utf-8")
-subprocess.Popen(
-    [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{HARNESS_PORT}"],
-    stdout=cf_log_fh,
-    stderr=subprocess.STDOUT,
-    start_new_session=True,
-)
+# Auto-install cloudflared if Cell 5 was skipped.
+cf_bin = Path("/usr/local/bin/cloudflared")
+if not cf_bin.exists():
+    print("Installing cloudflared...")
+    subprocess.run(
+        [
+            "curl",
+            "-fsSL",
+            "-o",
+            str(cf_bin),
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+        ],
+        check=True,
+    )
+    os.chmod(cf_bin, 0o755)
 
-harness_tunnel_url = ""
-url_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-deadline = time.time() + 45
-while time.time() < deadline:
-    txt = cf_log.read_text(encoding="utf-8", errors="replace")
-    m = url_re.search(txt)
-    if m:
-        harness_tunnel_url = m.group(0)
-        break
-    time.sleep(1.0)
+pages_origin = "https://christbinea.github.io"
+if GITHUB_PAGES_URL.strip():
+    parsed_pages = urllib.parse.urlparse(GITHUB_PAGES_URL.strip())
+    if parsed_pages.scheme and parsed_pages.netloc:
+        pages_origin = f"{parsed_pages.scheme}://{parsed_pages.netloc}"
+
+def _start_and_verify_harness_tunnel(attempt_num: int) -> tuple[str, bool, Path]:
+    cf_log = Path("/content/harness_tunnel.log")
+    subprocess.run(f"pkill -f 'cloudflared.*127\\.0\\.0\\.1:{HARNESS_PORT}' || true", shell=True)
+    time.sleep(0.8)
+    cf_log_fh = open(cf_log, "w", encoding="utf-8")
+    subprocess.Popen(
+        [
+            str(cf_bin),
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            "http2",
+            "--url",
+            f"http://127.0.0.1:{HARNESS_PORT}",
+        ],
+        stdout=cf_log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+    url = ""
+    url_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+    t_deadline = time.time() + 45
+    while time.time() < t_deadline:
+        txt = cf_log.read_text(encoding="utf-8", errors="replace")
+        m = url_re.search(txt)
+        if m:
+            url = m.group(0)
+            break
+        time.sleep(1.0)
+
+    if not url:
+        return "", False, cf_log
+
+    print(f"Verifying public tunnel (attempt {attempt_num}): {url} ...")
+    verified = False
+    for _ in range(15):
+        try:
+            opt_req = urllib.request.Request(
+                f"{url}/api/health",
+                method="OPTIONS",
+                headers={
+                    "Origin": pages_origin,
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "authorization",
+                },
+            )
+            with urllib.request.urlopen(opt_req, timeout=8) as r_opt:
+                opt_acao = r_opt.headers.get("access-control-allow-origin")
+                if r_opt.status != 200 or not opt_acao:
+                    time.sleep(2)
+                    continue
+
+            get_req = urllib.request.Request(
+                f"{url}/api/health",
+                headers={
+                    "Origin": pages_origin,
+                    "Authorization": f"Bearer {BRIDGE_API_KEY}",
+                },
+            )
+            with urllib.request.urlopen(get_req, timeout=8) as r_get:
+                get_acao = r_get.headers.get("access-control-allow-origin")
+                if r_get.status == 200 and get_acao:
+                    verified = True
+                    break
+        except Exception:
+            pass
+        time.sleep(2)
+    return url, verified, cf_log
+
+harness_tunnel_url, tunnel_verified, cf_log = _start_and_verify_harness_tunnel(1)
+if not tunnel_verified:
+    print("[WARN] First tunnel failed live HTTPS + CORS verification; retrying once...")
+    harness_tunnel_url, tunnel_verified, cf_log = _start_and_verify_harness_tunnel(2)
 
 if not harness_tunnel_url:
     print(cf_log.read_text(encoding="utf-8", errors="replace")[-2000:])
     raise RuntimeError("Failed to obtain trycloudflare.com URL for Full Harness.")
+
+if not tunnel_verified:
+    print("[WARN] Tunnel URL acquired, but live HTTPS + CORS verification timed out:")
+    print(cf_log.read_text(encoding="utf-8", errors="replace")[-1500:])
 
 pages_base = GITHUB_PAGES_URL.strip().rstrip("/")
 if pages_base:
@@ -1173,6 +1302,7 @@ print("  QWEN HARNESS — FULL MOBILE & WEB HARNESS READY (OPTION B)")
 print(bar)
 print(f"Harness Backend URL : {harness_tunnel_url}")
 print(f"Access Token        : {BRIDGE_API_KEY}")
+print(f"Tunnel Status       : {'Verified Online (HTTPS + CORS OK)' if tunnel_verified else 'Warning (check /content/harness_tunnel.log)'}")
 print(f"Workspace           : {ws_dir}")
 if pages_base:
     print(bar)

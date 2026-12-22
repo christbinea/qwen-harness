@@ -334,30 +334,6 @@ def create_app(
         lifespan=lifespan,
     )
 
-    extra_cors = [
-        o.strip().rstrip("/")
-        for o in os.environ.get("QWEN_HARNESS_CORS_ORIGINS", "").split(",")
-        if o.strip()
-    ]
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:4173",
-            "http://localhost:4173",
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            *extra_cors,
-        ],
-        allow_origin_regex=(
-            r"^https://[a-zA-Z0-9-]+\.github\.io$"
-            r"|^https://[a-zA-Z0-9-]+\.trycloudflare\.com$"
-            r"|^http://(127\.0\.0\.1|localhost)(:\d+)?$"
-        ),
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-
     effective_token = (
         access_token
         if access_token is not None
@@ -384,6 +360,15 @@ def create_app(
                         content={"detail": "Unauthorized: invalid or missing harness access token"},
                     )
             return await call_next(request)
+
+    # Register CORSMiddleware LAST so Starlette runs it OUTERMOST (wraps 401/403/500 responses too).
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     # Expose core services on app.state for tests & inspection.
     app.state.config_manager = config_manager

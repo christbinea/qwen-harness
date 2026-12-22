@@ -73,6 +73,12 @@ export function ComputeView({
   }, []);
 
   useEffect(() => {
+    const latest = getRemoteBackendConfig();
+    if (!remoteUrl && latest.url) setRemoteUrl(latest.url);
+    if (!remoteToken && latest.token) setRemoteToken(latest.token);
+  }, [config, gpuStatus, remoteUrl, remoteToken]);
+
+  useEffect(() => {
     if (!config) return;
     setBaseUrl(config.colab_base_url || '');
     setApiKey(config.colab_api_key || '');
@@ -313,8 +319,10 @@ export function ComputeView({
                   setTestingRemote(true);
                   setRemoteMsg(null);
                   const res = await testBackendConnection(remoteUrl, remoteToken);
+                  if (res.normalizedUrl !== remoteUrl) setRemoteUrl(res.normalizedUrl);
+                  if (res.normalizedToken !== remoteToken) setRemoteToken(res.normalizedToken);
                   if (res.ok) {
-                    setRemoteBackendConfig(remoteUrl, remoteToken);
+                    setRemoteBackendConfig(res.normalizedUrl, res.normalizedToken);
                     setRemoteMsg({ kind: 'ok', text: `Connected to remote Qwen Harness (v${res.version || '0.1.0'}).` });
                     await onRemoteConnected?.();
                     refreshDiagnostics();
