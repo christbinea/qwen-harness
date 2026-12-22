@@ -1200,6 +1200,7 @@ HF_TOKEN = ""  # @param {type:"string"}
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -1208,6 +1209,7 @@ from pathlib import Path
 TRELLIS_REPO_URL = "https://github.com/microsoft/TRELLIS.2.git"
 TRELLIS_REPO_DIR = Path("/content/TRELLIS.2")
 TRELLIS_MODEL_ID = "microsoft/TRELLIS.2-4B"
+EXT_DIR = Path("/tmp/extensions")
 
 token = HF_TOKEN.strip() or os.environ.get("HF_TOKEN", "").strip()
 if not token:
@@ -1232,99 +1234,241 @@ else:
 def _has_mod(mod_name: str) -> bool:
     return importlib.util.find_spec(mod_name) is not None
 
+def _ensure_eigen_headers(target_eigen_dir: Path) -> None:
+    """Populate missing eigen submodule headers from Ubuntu libeigen3-dev."""
+    if (target_eigen_dir / "Eigen").exists():
+        return
+    sys_eigen = Path("/usr/include/eigen3/Eigen")
+    if sys_eigen.exists():
+        target_eigen_dir.mkdir(parents=True, exist_ok=True)
+        dst = target_eigen_dir / "Eigen"
+        if dst.exists() or dst.is_symlink():
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            else:
+                shutil.rmtree(dst)
+        shutil.copytree(sys_eigen, dst)
+        print(f"Copied system Eigen headers into {dst}")
+
+failed_steps = []
+verify_error = ""
+attn_backend = "flash_attn"
 installed_ok = False
+
 if INSTALL_TRELLIS2:
     t0 = time.time()
     os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     os.environ["CUDA_HOME"] = "/usr/local/cuda"
+    os.environ["PYTHONNOUSERSITE"] = "1"
     os.environ["MAX_JOBS"] = "4"
 
+    torch_ver = ""
     try:
         import torch
 
+        torch_ver = torch.__version__.split("+", 1)[0]
         if torch.cuda.is_available():
             major, minor = torch.cuda.get_device_capability(0)
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
-            print(f"Detected CUDA arch {major}.{minor} on {torch.cuda.get_device_name(0)}")
+            print(f"Detected torch=={torch.__version__} | CUDA arch {major}.{minor} on {torch.cuda.get_device_name(0)}")
     except Exception as exc:
         print(f"Warning: could not detect CUDA arch ({exc}); defaulting TORCH_CUDA_ARCH_LIST=8.9")
         os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9"
 
-    print("\n=== Installing system build tools for TRELLIS.2 CUDA extensions ===")
+    print("\n=== [1/5] Installing system build tools (incl. libeigen3-dev) ===")
     subprocess.run(
-        "apt-get update -qq && apt-get install -y -qq ninja-build libopenexr-dev libgl1-mesa-dev >/dev/null",
+        "apt-get update -qq && apt-get install -y -qq ninja-build libopenexr-dev libgl1-mesa-dev libjpeg-dev libeigen3-dev >/dev/null",
         shell=True,
         check=False,
     )
 
+    print(f"\n=== [2/5] Preparing {TRELLIS_REPO_DIR} ===")
     if not TRELLIS_REPO_DIR.exists():
-        print(f"\n=== Cloning {TRELLIS_REPO_URL} (--recursive) ===")
         subprocess.run(
-            ["git", "clone", "--recursive", "--depth", "1", TRELLIS_REPO_URL, str(TRELLIS_REPO_DIR)],
+            ["git", "clone", "--recursive", TRELLIS_REPO_URL, str(TRELLIS_REPO_DIR)],
             check=True,
         )
     else:
-        print(f"\nTRELLIS.2 repository already present at {TRELLIS_REPO_DIR}")
-
-    print("\n=== Installing Python dependencies for TRELLIS.2 & rembg fallback ===")
+        print(f"TRELLIS.2 repository already present at {TRELLIS_REPO_DIR}")
     subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "-q",
-            "trimesh",
-            "xatlas",
-            "kornia",
-            "timm",
-            "easydict",
-            "imageio",
-            "opencv-python-headless",
-            "scipy",
-            "tqdm",
-            "rembg",
-            "onnxruntime-gpu",
-        ],
+        ["git", "-C", str(TRELLIS_REPO_DIR), "submodule", "update", "--init", "--recursive"],
         check=False,
     )
+    _ensure_eigen_headers(TRELLIS_REPO_DIR / "o-voxel" / "third_party" / "eigen")
 
-    setup_sh = TRELLIS_REPO_DIR / "setup.sh"
-    if not _has_mod("o_voxel"):
-        print("\n=== Compiling TRELLIS.2 CUDA extensions (o_voxel, cumesh, flexgemm, nvdiffrast, flash-attn) ===")
-        print("Note: first-time compilation on Colab typically takes 6-12 minutes.")
-        if setup_sh.exists():
-            cmd = (
-                f"cd {TRELLIS_REPO_DIR} && export PYTHONNOUSERSITE=1 && "
-                "bash ./setup.sh --basic --flash-attn --nvdiffrast --nvdiffrec --cumesh --o-voxel --flexgemm"
-            )
-            res = subprocess.run(cmd, shell=True, check=False)
-            if res.returncode != 0:
-                print(f"setup.sh exited with code {res.returncode}; attempting direct o_voxel build...")
-                subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "pip",
-                        "install",
-                        "--no-build-isolation",
-                        str(TRELLIS_REPO_DIR / "o-voxel"),
-                    ],
+    print("\n=== [3/5] Installing Python dependencies (preserving torch/transformers/diffusers) ===")
+    py_deps = [
+        "imageio",
+        "imageio-ffmpeg",
+        "tqdm",
+        "easydict",
+        "opencv-python-headless",
+        "ninja",
+        "trimesh",
+        "xatlas",
+        "lpips",
+        "zstandard",
+        "kornia",
+        "timm",
+        "plyfile",
+        "rembg",
+        "onnxruntime-gpu",
+    ]
+    res_py = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *py_deps], check=False)
+    if res_py.returncode != 0:
+        failed_steps.append(f"python_deps (rc={res_py.returncode})")
+
+    if not _has_mod("utils3d"):
+        res_u3d = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "--no-deps",
+                "git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8",
+            ],
+            check=False,
+        )
+        if res_u3d.returncode != 0:
+            failed_steps.append(f"utils3d (rc={res_u3d.returncode})")
+
+    print("\n=== [4/5] Selecting fast attention backend (flash_attn binary or xformers) ===")
+    if _has_mod("flash_attn"):
+        attn_backend = "flash_attn"
+        print("Using existing flash_attn installation.")
+    else:
+        res_fa = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "flash-attn"],
+            check=False,
+        )
+        if res_fa.returncode == 0 and _has_mod("flash_attn"):
+            attn_backend = "flash_attn"
+            print("Installed prebuilt flash_attn wheel.")
+        else:
+            print("No prebuilt flash-attn wheel matched this Colab runtime; installing xformers fallback...")
+            if not _has_mod("xformers"):
+                res_xf = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "xformers"],
                     check=False,
                 )
+                if res_xf.returncode != 0 and torch_ver:
+                    res_xf = subprocess.run(
+                        [sys.executable, "-m", "pip", "install", "-q", "xformers", f"torch=={torch_ver}"],
+                        check=False,
+                    )
+                if res_xf.returncode != 0:
+                    failed_steps.append(f"xformers (rc={res_xf.returncode})")
+            if _has_mod("xformers"):
+                attn_backend = "xformers"
+                print("Using xformers attention backend (ATTN_BACKEND=xformers).")
+            else:
+                failed_steps.append("attention_backend (neither flash_attn nor xformers importable)")
+
+    print("\n=== [5/5] Building TRELLIS.2 CUDA extensions into /tmp/extensions ===")
+    print("Note: first-time CUDA compilation on Colab typically takes 5-10 minutes.")
+    EXT_DIR.mkdir(parents=True, exist_ok=True)
+
+    def _build_ext(name: str, mod_check: str, clone_cmd: list[str] | None, target_dir: Path, *, required: bool = True, eigen_subpath: Path | None = None) -> None:
+        if _has_mod(mod_check):
+            print(f"[OK] {name} already importable.")
+            return
+        print(f"\n--- Building {name} ---")
+        if target_dir.exists() and clone_cmd is not None:
+            shutil.rmtree(target_dir, ignore_errors=True)
+        if clone_cmd is not None:
+            rc = subprocess.run(clone_cmd, check=False).returncode
+            if rc != 0:
+                msg = f"{name} clone failed (rc={rc})"
+                print(f"[WARN] {msg}")
+                if required:
+                    failed_steps.append(msg)
+                return
+        if eigen_subpath is not None:
+            _ensure_eigen_headers(eigen_subpath)
+        res = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", str(target_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            tail = (res.stdout + "\n" + res.stderr)[-1800:]
+            print(f"[{'FAIL' if required else 'WARN'}] {name} build failed (rc={res.returncode}):\n{tail}")
+            if required:
+                failed_steps.append(f"{name} build failed (rc={res.returncode})")
         else:
-            print("Warning: setup.sh not found in TRELLIS.2 repo; check clone output above.")
+            print(f"[OK] Built {name}.")
+
+    _build_ext(
+        "nvdiffrast",
+        "nvdiffrast",
+        ["git", "clone", "-b", "v0.4.0", "--depth", "1", "https://github.com/NVlabs/nvdiffrast.git", str(EXT_DIR / "nvdiffrast")],
+        EXT_DIR / "nvdiffrast",
+        required=True,
+    )
+    _build_ext(
+        "CuMesh",
+        "cumesh",
+        ["git", "clone", "--recursive", "https://github.com/JeffreyXiang/CuMesh.git", str(EXT_DIR / "CuMesh")],
+        EXT_DIR / "CuMesh",
+        required=True,
+        eigen_subpath=EXT_DIR / "CuMesh" / "third_party" / "cubvh" / "third_party" / "eigen",
+    )
+    _build_ext(
+        "FlexGEMM",
+        "flex_gemm",
+        ["git", "clone", "--recursive", "https://github.com/JeffreyXiang/FlexGEMM.git", str(EXT_DIR / "FlexGEMM")],
+        EXT_DIR / "FlexGEMM",
+        required=True,
+    )
+
+    ovoxel_src = TRELLIS_REPO_DIR / "o-voxel"
+    ovoxel_dst = EXT_DIR / "o-voxel"
+    if not _has_mod("o_voxel"):
+        if ovoxel_dst.exists():
+            shutil.rmtree(ovoxel_dst, ignore_errors=True)
+        shutil.copytree(ovoxel_src, ovoxel_dst)
+        _ensure_eigen_headers(ovoxel_dst / "third_party" / "eigen")
+    _build_ext(
+        "o_voxel",
+        "o_voxel",
+        None,
+        ovoxel_dst,
+        required=True,
+        eigen_subpath=ovoxel_dst / "third_party" / "eigen",
+    )
+
+    # Best-effort optional renderer (not required by o_voxel.postprocess.to_glb)
+    _build_ext(
+        "nvdiffrec",
+        "nvdiffrec_render",
+        ["git", "clone", "-b", "renderutils", "--depth", "1", "https://github.com/JeffreyXiang/nvdiffrec.git", str(EXT_DIR / "nvdiffrec")],
+        EXT_DIR / "nvdiffrec",
+        required=False,
+    )
+
+    # Real fresh-subprocess import verification matching gpu_bridge.py exactly
+    verify_code = (
+        "import os, sys; "
+        f"sys.path.insert(0, {str(TRELLIS_REPO_DIR)!r}); "
+        f"os.environ['ATTN_BACKEND'] = {attn_backend!r}; "
+        f"os.environ['SPARSE_ATTN_BACKEND'] = {attn_backend!r}; "
+        "import utils3d, nvdiffrast.torch, cumesh, flex_gemm, o_voxel, o_voxel.postprocess; "
+        "from trellis2.pipelines import Trellis2ImageTo3DPipeline; "
+        "print('ALL_TRELLIS2_IMPORTS_OK')"
+    )
+    ver = subprocess.run([sys.executable, "-c", verify_code], capture_output=True, text=True, check=False)
+    installed_ok = ver.returncode == 0 and "ALL_TRELLIS2_IMPORTS_OK" in ver.stdout
+    if installed_ok:
+        print(f"\nALL_TRELLIS2_IMPORTS_OK (attn_backend={attn_backend}, elapsed {time.time() - t0:.1f}s)")
     else:
-        print("o_voxel already importable; skipping CUDA extension rebuild.")
+        verify_error = (ver.stdout + "\n" + ver.stderr).strip()[-2000:]
+        print(f"\n[ERROR] TRELLIS.2 verification failed:\n{verify_error}")
 
-    if str(TRELLIS_REPO_DIR) not in sys.path:
-        sys.path.insert(0, str(TRELLIS_REPO_DIR))
-
-    installed_ok = _has_mod("o_voxel") and (TRELLIS_REPO_DIR / "trellis2").exists()
-    print(f"\nTRELLIS.2 install check: installed_ok={installed_ok} (elapsed {time.time() - t0:.1f}s)")
-
-if PRECACHE_TRELLIS2_WEIGHTS:
+if PRECACHE_TRELLIS2_WEIGHTS and installed_ok:
     from huggingface_hub import snapshot_download
 
     print(f"\n=== Pre-caching {TRELLIS_MODEL_ID} weights ===")
@@ -1336,9 +1480,18 @@ trellis_info = {
     "repo_dir": str(TRELLIS_REPO_DIR),
     "model_id": TRELLIS_MODEL_ID,
     "hf_token": token,
+    "attn_backend": attn_backend,
+    "failed_steps": failed_steps,
+    "verify_error": verify_error,
 }
 Path("/content/trellis_info.json").write_text(json.dumps(trellis_info, indent=2), encoding="utf-8")
-print("Wrote /content/trellis_info.json (gpu_bridge.py loads this automatically on 3D Studio requests).")
+print("Wrote /content/trellis_info.json")
+
+if INSTALL_TRELLIS2 and not installed_ok:
+    raise RuntimeError(
+        f"TRELLIS.2-4B installation incomplete (failed_steps={failed_steps}). "
+        f"Verification output:\n{verify_error}"
+    )
 '''
 
     notebook = {

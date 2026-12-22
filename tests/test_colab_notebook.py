@@ -871,6 +871,13 @@ def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
         "o_voxel",
         "HF_TOKEN",
         "trellis_info.json",
+        "libeigen3-dev",
+        "utils3d",
+        "CuMesh",
+        "FlexGEMM",
+        "nvdiffrast",
+        "ALL_TRELLIS2_IMPORTS_OK",
+        "attn_backend",
     ):
         assert marker in cell7, f"Cell 7 missing expected marker: {marker}"
 

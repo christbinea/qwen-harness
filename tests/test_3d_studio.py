@@ -295,3 +295,29 @@ async def test_image_to_3d_agent_tool(tmp_path: Path) -> None:
         assert res["ok"] is True
         assert res["path"].endswith(".glb")
         assert (ws_dir / res["path"]).read_bytes()[:4] == b"glTF"
+
+
+def test_trellis_attn_backend_and_import_error_diagnostics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    mod = _load_gpu_bridge()
+
+    # Explicit preference wins
+    monkeypatch.setenv("ATTN_BACKEND", "xformers")
+    assert mod.select_trellis_attn_backend() == "xformers"
+    assert mod.select_trellis_attn_backend("flash_attn") == "flash_attn"
+    monkeypatch.delenv("ATTN_BACKEND", raising=False)
+
+    # Trellis2Engine.load() surfaces exact missing module name in RuntimeError
+    cfg = mod.BridgeConfig(api_key="diag-key", trellis_code_dir=str(tmp_path / "missing_repo"))
+    engine = mod.Trellis2Engine(cfg)
+    with pytest.raises(RuntimeError) as exc_info:
+        engine.load(vram_total_mb=23034)
+    msg = str(exc_info.value)
+    assert "failed to import" in msg.lower()
+    assert "trellis2" in msg.lower()
+
+    # IsolatedTrellisWorker.is_installed() respects explicit installed=False in trellis_info.json
+    repo_dir = tmp_path / "TRELLIS.2"
+    repo_dir.mkdir()
+    monkeypatch.setattr(mod, "_read_json_file", lambda _p: {"installed": False, "repo_dir": str(repo_dir)})
+    worker = mod.IsolatedTrellisWorker(mod.BridgeConfig(api_key="diag-key", trellis_code_dir=str(repo_dir)))
+    assert worker.is_installed() is False

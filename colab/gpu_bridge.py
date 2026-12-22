@@ -197,6 +197,21 @@ def should_enable_trellis_low_vram(vram_total_mb: int) -> bool:
     return vram_total_mb <= 0 or vram_total_mb < LOW_VRAM_QUANTIZE_TE_THRESHOLD_MB
 
 
+def select_trellis_attn_backend(preferred: str | None = None) -> str:
+    """Pick 'flash_attn' or 'xformers' for TRELLIS.2 without failing on missing flash_attn."""
+    import importlib.util
+
+    valid = {"flash_attn", "xformers", "flash_attn_3"}
+    explicit = (preferred or os.environ.get("ATTN_BACKEND") or "").strip().lower()
+    if explicit in valid:
+        return explicit
+    if importlib.util.find_spec("flash_attn") is not None:
+        return "flash_attn"
+    if importlib.util.find_spec("xformers") is not None:
+        return "xformers"
+    return "flash_attn"
+
+
 def select_trellis_pipeline_type(
     requested: str | None,
     vram_total_mb: int,
@@ -1611,6 +1626,13 @@ class Trellis2Engine:
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         self._apply_hf_token()
 
+        info = _read_json_file("/content/trellis_info.json")
+        backend = select_trellis_attn_backend(
+            str(info.get("attn_backend") or "").strip() or None
+        )
+        os.environ.setdefault("ATTN_BACKEND", backend)
+        os.environ.setdefault("SPARSE_ATTN_BACKEND", backend)
+
         code_dir = Path(self.config.trellis_code_dir or TRELLIS_LOCAL_REPO_DIR)
         if code_dir.exists() and str(code_dir) not in sys.path:
             sys.path.insert(0, str(code_dir))
@@ -1621,10 +1643,12 @@ class Trellis2Engine:
         try:
             from trellis2.pipelines import Trellis2ImageTo3DPipeline  # type: ignore
             import o_voxel  # noqa: F401  # type: ignore
+            import o_voxel.postprocess  # noqa: F401  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
-                "microsoft/TRELLIS.2 is not installed on this Colab runtime. "
-                "Run Cell 7 in Qwen_Harness_Colab_GPU.ipynb to install TRELLIS.2-4B and its CUDA extensions."
+                f"microsoft/TRELLIS.2 failed to import ({type(exc).__name__}: {exc}). "
+                "Run the latest Cell 7 in Qwen_Harness_Colab_GPU.ipynb (and restart Cell 4 if you updated the notebook) "
+                "so trellis2, o_voxel, cumesh, flex_gemm, nvdiffrast, utils3d, and flash_attn/xformers are all installed."
             ) from exc
 
         logger.info(
@@ -1866,8 +1890,8 @@ class IsolatedTrellisWorker:
         if self._worker_cmd_factory is not None:
             return True
         info = _read_json_file("/content/trellis_info.json")
-        if info.get("installed"):
-            return True
+        if "installed" in info:
+            return bool(info["installed"])
         return Path(self.config.trellis_code_dir or TRELLIS_LOCAL_REPO_DIR).exists()
 
     @property
@@ -1923,6 +1947,9 @@ class IsolatedTrellisWorker:
         env["PYTHONUNBUFFERED"] = "1"
         env["OPENCV_IO_ENABLE_OPENEXR"] = "1"
         env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        if info.get("attn_backend"):
+            env["ATTN_BACKEND"] = str(info["attn_backend"])
+            env["SPARSE_ATTN_BACKEND"] = str(info["attn_backend"])
         if info.get("hf_token") and not env.get("HF_TOKEN"):
             env["HF_TOKEN"] = str(info["hf_token"])
 
