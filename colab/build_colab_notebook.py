@@ -59,12 +59,12 @@ def build_notebook() -> dict:
     cell0_md = """
 # Qwen Harness — Dual-Model Uncensored GPU Bridge (Google Colab)
 
-Self-contained Colab GPU backend powering your local **Qwen Harness** (`http://127.0.0.1:4173`) over a private, **Bearer-token-authenticated** Cloudflare tunnel.
+Self-contained Colab GPU backend powering **Qwen Harness** on **GitHub Pages** (`https://christbinea.github.io/qwen-harness/`) for both **Laptop** and **Phone** over a **Bearer-token-authenticated** public tunnel (`localhost.run` default, with `pinggy`, `cloudflared`, and `ngrok` options).
 
 ### Models Hosted
 1. **LLM (Chat, Thinking & Tool Calling):** [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) via `ggml-org/llama.cpp` (`b13005` CUDA 12.8 prebuilt binary with automatic source-build fallback) on private loopback port `18080`.
 2. **Image Generation & Image Editing:** [`chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized`](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized) (quantized transformer + **4-step Turbo LoRA** `chatrlabs-omni-turbo-4step-fp32.safetensors`) paired with base [`Qwen/Qwen-Image-2.1`](https://huggingface.co/Qwen/Qwen-Image-2.1) text encoder (`Qwen3-VL-8B`), processor, and VAE via Diffusers `QwenImage21Pipeline`.
-3. **Image-to-3D (PBR GLB Assets — Cell 7):** [`microsoft/TRELLIS.2-4B`](https://huggingface.co/microsoft/TRELLIS.2-4B) (`o_voxel.postprocess.to_glb`) running in its own subprocess-isolated worker with automatic `low_vram` offloading on L4 (24 GB) / T4 (15 GB).
+3. **Image-to-3D (PBR GLB Assets — Cell 6):** [`microsoft/TRELLIS.2-4B`](https://huggingface.co/microsoft/TRELLIS.2-4B) (`o_voxel.postprocess.to_glb`) running in its own isolated Python 3.12 virtualenv (`/content/trellis2_venv`) with automatic `low_vram` offloading on L4 (24 GB) / T4 (15 GB).
 
 ### Automatic VRAM, Context & Quantization Strategy
 | Colab GPU | VRAM | Qwen4-35B-A3B GGUF | LLM Context Ladder (`-np 1 -ctk q4_0 -ctv q4_0`) | Qwen-Image-2.1 Transformer + Text Encoder | Residency Mode |
@@ -74,9 +74,9 @@ Self-contained Colab GPU backend powering your local **Qwen Harness** (`http://1
 | **L4 (Primary)** | 24 GB | `AD-IQ3_S` | `65536` -> `32768` -> `16384` | `NF4-bnb` (3.67 GB) + **4-bit NF4 TE** (~10 GB CUDA) | Auto-swap (isolated worker) |
 | **T4** | 15 GB | `AD-IQ2_XS` | `32768` -> `16384` -> `8192` | `NF4-bnb` + **4-bit TE freed pre-denoise** + VAE slicing + 0.75x OOM retry | Auto-swap (isolated worker) |
 
-> **Reliability:** `Qwen-Image-2.1` runs inside a subprocess-isolated child worker (reclaiming 100% VRAM on unload and keeping `gpu_bridge.py` online even if image inference fails), image jobs use Cloudflare-timeout-proof async polling (`/v1/images/jobs`), and Cell 4 runs a lightweight auto-restart supervisor checked automatically by Cell 5.
+> **Reliability:** `Qwen-Image-2.1` runs inside a subprocess-isolated child worker (reclaiming 100% VRAM on unload and keeping `gpu_bridge.py` online even if image inference fails), image jobs use timeout-proof async polling (`/v1/images/jobs`), and Cell 4 runs a lightweight auto-restart supervisor checked automatically by Cell 5.
 
-> **How to use:** Select **Runtime -> Change runtime type -> L4 GPU** (or A100 / T4), run Cells 1–5 (or Cells 1–4 + Cell 6 for Phone/GitHub Pages). Run **Cell 7** once if you want **3D Studio** (`microsoft/TRELLIS.2-4B`).
+> **How to use:** Select **Runtime -> Change runtime type -> L4 GPU** (or A100 / T4), run **Cells 1–5**, and click the printed **1-Tap Link** for Laptop (`Full Harness Mode`) or Phone (`Simple Mode`). Run **Cell 6** once if you want **3D Studio** (`microsoft/TRELLIS.2-4B`).
 """
 
     cell1_setup = '''
@@ -821,179 +821,102 @@ print(f"Supervised GPU Bridge live at http://127.0.0.1:{{BRIDGE_PORT}}")
 print(json.dumps(status_payload, indent=2))
 '''
 
-    cell5_tunnel = r'''
-# @title 5. Start Private Cloudflared Tunnel & Print Connection Credentials
-import json
+    tunnel_runner_src = r'''"""Persistent public tunnel supervisor for Qwen Harness Cell 5."""
 import os
-import re
 import subprocess
 import sys
-import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-bridge_info = (
-    json.loads(Path("/content/bridge_info.json").read_text(encoding="utf-8"))
-    if Path("/content/bridge_info.json").exists()
-    else {}
-)
-auth_info = (
-    json.loads(Path("/content/bridge_auth.json").read_text(encoding="utf-8"))
-    if Path("/content/bridge_auth.json").exists()
-    else {}
-)
+LOG_PATH = Path(os.environ.get("TUNNEL_LOG", "/content/harness_tunnel.log"))
+PROVIDER = os.environ.get("TUNNEL_PROVIDER", "localhost.run").strip().lower()
+PORT = int(os.environ.get("HARNESS_PORT", "18100"))
+NGROK_TOKEN = os.environ.get("NGROK_AUTHTOKEN", "").strip()
+CF_BIN = os.environ.get("CF_BIN", "/usr/local/bin/cloudflared")
 
-BRIDGE_PORT = int(globals().get("BRIDGE_PORT") or bridge_info.get("bridge_port", 18000))
-BRIDGE_API_KEY = globals().get("BRIDGE_API_KEY") or auth_info.get("api_key", "")
-if not BRIDGE_API_KEY:
-    raise RuntimeError("BRIDGE_API_KEY not found. Run Cell 4 first.")
 
-def _check_local_bridge(port: int, api_key: str) -> bool:
-    try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/gpu/status",
-            headers={"Authorization": f"Bearer {api_key}"},
+def _log(msg: str) -> None:
+    with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(msg + "\n")
+        fh.flush()
+
+
+def _stream_cmd(cmd: list[str], *, keep_stdin_open: bool = False) -> None:
+    with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if keep_stdin_open else subprocess.DEVNULL,
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
         )
-        with urllib.request.urlopen(req, timeout=3) as r:
-            return r.status == 200
-    except Exception:
-        return False
+        proc.wait()
 
-# Ensure gpu_bridge.py is actually running before starting cloudflared!
-if not _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
-    print(f"GPU Bridge not responding on 127.0.0.1:{BRIDGE_PORT}; auto-starting...")
-    bridge_script = Path(bridge_info.get("bridge_script", "/content/gpu_bridge.py"))
-    supervisor_script = Path(bridge_info.get("supervisor_script", "/content/bridge_supervisor.py"))
-    bridge_log = Path(bridge_info.get("log_path", "/content/gpu_bridge.log"))
-    if not bridge_script.exists():
-        raise RuntimeError("Missing /content/gpu_bridge.py. Please run Cell 4 first.")
 
-    subprocess.run("pkill -f '/content/bridge_supervisor.py' || true", shell=True)
-    subprocess.run("pkill -f '/content/gpu_bridge.py' || true", shell=True)
-    time.sleep(1.0)
-
-    env = os.environ.copy()
-    env["BRIDGE_API_KEY"] = BRIDGE_API_KEY
-    env["BRIDGE_HOST"] = "127.0.0.1"
-    env["BRIDGE_PORT"] = str(BRIDGE_PORT)
-    env["BRIDGE_SCRIPT"] = str(bridge_script)
-    env["BRIDGE_LOG"] = str(bridge_log)
-    env["PYTHONUNBUFFERED"] = "1"
-
-    target_script = supervisor_script if supervisor_script.exists() else bridge_script
-    subprocess.Popen(
-        [sys.executable, str(target_script)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=env,
-        start_new_session=True,
-    )
-
-    deadline = time.time() + 45
-    restarted_ok = False
-    while time.time() < deadline:
-        if _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
-            restarted_ok = True
-            break
-        time.sleep(0.75)
-    if not restarted_ok:
-        log_tail = (
-            bridge_log.read_text(encoding="utf-8", errors="replace")[-2000:]
-            if bridge_log.exists()
-            else ""
+def main() -> None:
+    _log(f"[runner] Starting tunnel provider={PROVIDER} for 127.0.0.1:{PORT}")
+    if PROVIDER == "localhost.run":
+        _stream_cmd(
+            [
+                "ssh",
+                "-T",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "BatchMode=yes",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "ExitOnForwardFailure=yes",
+                "-R", f"80:127.0.0.1:{PORT}",
+                "nokey@localhost.run",
+            ],
+            keep_stdin_open=True,
         )
-        raise RuntimeError(
-            f"Auto-starting GPU Bridge on 127.0.0.1:{BRIDGE_PORT} failed. Log tail:\n{log_tail}"
+    elif PROVIDER == "pinggy":
+        import pinggy  # type: ignore
+
+        tunnel = pinggy.start_tunnel(
+            forwardto=f"127.0.0.1:{PORT}",
+            arguments="x:passpreflight",
         )
-    print(f"GPU Bridge auto-started and healthy on http://127.0.0.1:{BRIDGE_PORT}")
-else:
-    print(f"Local GPU Bridge verified healthy on http://127.0.0.1:{BRIDGE_PORT}")
-
-cf = Path("/usr/local/bin/cloudflared")
-if not cf.exists():
-    subprocess.run(
-        [
-            "curl",
-            "-fsSL",
-            "-o",
-            str(cf),
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-        ],
-        check=True,
-    )
-    os.chmod(cf, 0o755)
-
-subprocess.run(f"pkill -f 'cloudflared.*127\\.0\\.0\\.1:{BRIDGE_PORT}' || true", shell=True)
-time.sleep(1)
-
-_cf_proc = subprocess.Popen(
-    [str(cf), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{BRIDGE_PORT}"],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    text=True,
-)
-
-tunnel_url = None
-t_start = time.time()
-assert _cf_proc.stdout is not None
-for line in _cf_proc.stdout:
-    m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-    if m:
-        tunnel_url = m.group(0)
-        break
-    if time.time() - t_start > 45:
-        break
-
-# Drain cloudflared output in a daemon thread so the tunnel never stalls.
-threading.Thread(target=lambda: [None for _ in _cf_proc.stdout], daemon=True).start()
-
-if not tunnel_url:
-    raise RuntimeError("Could not acquire a Cloudflare quick tunnel URL.")
-
-# Brief verification over the live tunnel (allows DNS propagation).
-tunnel_verified = False
-for _ in range(10):
-    try:
-        req = urllib.request.Request(
-            f"{tunnel_url}/api/gpu/status",
-            headers={"Authorization": f"Bearer {BRIDGE_API_KEY}"},
+        for u in getattr(tunnel, "urls", []) or []:
+            _log(f"TUNNEL_URL={u}")
+        tunnel.wait()
+    elif PROVIDER == "cloudflared":
+        _stream_cmd(
+            [
+                CF_BIN,
+                "tunnel",
+                "--no-autoupdate",
+                "--protocol",
+                "http2",
+                "--url",
+                f"http://127.0.0.1:{PORT}",
+            ],
+            keep_stdin_open=False,
         )
-        with urllib.request.urlopen(req, timeout=8) as r:
-            if r.status == 200:
-                tunnel_verified = True
-                break
-    except Exception:
-        time.sleep(2)
+    elif PROVIDER == "ngrok":
+        from pyngrok import ngrok  # type: ignore
 
-bar = "=" * 72
-print(bar)
-print("  QWEN HARNESS — COLAB GPU BRIDGE READY (BEARER TOKEN PROTECTED)")
-print(bar)
-print(f"Connection URL : {tunnel_url}")
-print(f"Bearer Token   : {BRIDGE_API_KEY}")
-print(f"Tunnel Status  : {'Verified Online' if tunnel_verified else 'Starting (DNS propagating)'}")
-print(bar)
-print("Paste the Connection URL and Bearer Token into your local Qwen Harness")
-print("(http://127.0.0.1:4173 -> Compute tab), or copy the JSON below:")
-print(
-    json.dumps(
-        {
-            "colab_base_url": tunnel_url,
-            "colab_api_key": BRIDGE_API_KEY,
-        },
-        indent=2,
-    )
-)
-print(bar)
-print("Keep this Colab tab open while using your local harness.")
+        if NGROK_TOKEN:
+            ngrok.set_auth_token(NGROK_TOKEN)
+        t = ngrok.connect(PORT, "http")
+        _log(f"TUNNEL_URL={t.public_url}")
+        while True:
+            time.sleep(30)
+    else:
+        raise SystemExit(f"Unsupported TUNNEL_PROVIDER: {PROVIDER}")
+
+
+if __name__ == "__main__":
+    main()
 '''
 
-    cell6_harness = r'''
-# @title 6. (Option B — Phone & GitHub Pages) Start Full Harness Backend on Colab + Magic Link
-GITHUB_REPO_URL = "https://github.com/christbinea/qwen-harness.git"  # @param {type:"string"}
-GITHUB_PAGES_URL = "https://christbinea.github.io/qwen-harness/"  # @param {type:"string"}
+    cell5_harness = f'''
+# @title 5. Start Full Harness Backend & Public Magic Link (GitHub Pages — Laptop & Phone)
+GITHUB_REPO_URL = "https://github.com/christbinea/qwen-harness.git"  # @param {{type:"string"}}
+GITHUB_PAGES_URL = "https://christbinea.github.io/qwen-harness/"  # @param {{type:"string"}}
+TUNNEL_PROVIDER = "localhost.run"  # @param ["localhost.run", "pinggy", "cloudflared", "ngrok"]
+NGROK_AUTHTOKEN = ""  # @param {{type:"string"}}
 
 import json
 import os
@@ -1019,7 +942,7 @@ if GITHUB_REPO_URL.strip():
         else:
             subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=False)
     else:
-        print(f"Cloning {GITHUB_REPO_URL.strip()}...")
+        print(f"Cloning {{GITHUB_REPO_URL.strip()}}...")
         subprocess.run(["git", "clone", "--depth", "1", GITHUB_REPO_URL.strip(), str(repo_dir)], check=True)
 elif not (repo_dir / "backend" / "server.py").exists():
     raise RuntimeError(
@@ -1051,12 +974,12 @@ subprocess.run(
 bridge_info = (
     json.loads(Path("/content/bridge_info.json").read_text(encoding="utf-8"))
     if Path("/content/bridge_info.json").exists()
-    else {}
+    else {{}}
 )
 auth_info = (
     json.loads(Path("/content/bridge_auth.json").read_text(encoding="utf-8"))
     if Path("/content/bridge_auth.json").exists()
-    else {}
+    else {{}}
 )
 BRIDGE_PORT = int(globals().get("BRIDGE_PORT") or bridge_info.get("bridge_port", 18000))
 BRIDGE_API_KEY = globals().get("BRIDGE_API_KEY") or auth_info.get("api_key", "")
@@ -1066,8 +989,8 @@ if not BRIDGE_API_KEY:
 def _check_local_bridge(port: int, api_key: str) -> bool:
     try:
         req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/gpu/status",
-            headers={"Authorization": f"Bearer {api_key}"},
+            f"http://127.0.0.1:{{port}}/api/gpu/status",
+            headers={{"Authorization": f"Bearer {{api_key}}"}},
         )
         with urllib.request.urlopen(req, timeout=3) as r:
             return r.status == 200
@@ -1076,7 +999,7 @@ def _check_local_bridge(port: int, api_key: str) -> bool:
 
 # Ensure local GPU Bridge (port 18000) is alive before booting Full Harness.
 if not _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
-    print(f"GPU Bridge not responding on 127.0.0.1:{BRIDGE_PORT}; auto-starting...")
+    print(f"GPU Bridge not responding on 127.0.0.1:{{BRIDGE_PORT}}; auto-starting...")
     bridge_script = Path(bridge_info.get("bridge_script", "/content/gpu_bridge.py"))
     supervisor_script = Path(bridge_info.get("supervisor_script", "/content/bridge_supervisor.py"))
     bridge_log = Path(bridge_info.get("log_path", "/content/gpu_bridge.log"))
@@ -1099,11 +1022,11 @@ if not _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
         b_deadline = time.time() + 45
         while time.time() < b_deadline:
             if _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
-                print(f"GPU Bridge auto-started on http://127.0.0.1:{BRIDGE_PORT}")
+                print(f"GPU Bridge auto-started on http://127.0.0.1:{{BRIDGE_PORT}}")
                 break
             time.sleep(0.75)
         else:
-            print(f"[WARN] GPU Bridge did not come up within 45s; continuing with Full Harness boot.")
+            print("[WARN] GPU Bridge did not come up within 45s; continuing with Full Harness boot.")
     else:
         print("[WARN] /content/gpu_bridge.py not found; run Cell 4 so GPU endpoints work.")
 
@@ -1114,19 +1037,21 @@ ws_dir = drive_ws if Path("/content/drive/MyDrive").exists() else Path("/content
 ws_dir.mkdir(parents=True, exist_ok=True)
 
 cfg_path = data_dir / "config.json"
-existing_cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+existing_cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {{}}
 existing_cfg.update(
-    {
-        "colab_base_url": f"http://127.0.0.1:{BRIDGE_PORT}",
+    {{
+        "colab_base_url": f"http://127.0.0.1:{{BRIDGE_PORT}}",
         "colab_api_key": BRIDGE_API_KEY,
         "active_workspace_path": str(ws_dir),
-    }
+    }}
 )
 cfg_path.write_text(json.dumps(existing_cfg, indent=2), encoding="utf-8")
 
 HARNESS_PORT = 18100
 subprocess.run("pkill -f 'uvicorn backend.server:app.*18100' || true", shell=True)
-subprocess.run(f"pkill -f 'cloudflared.*127\\.0\\.0\\.1:{HARNESS_PORT}' || true", shell=True)
+subprocess.run("pkill -f '/content/harness_tunnel_runner.py' || true", shell=True)
+subprocess.run("pkill -f 'nokey@localhost.run' || true", shell=True)
+subprocess.run(f"pkill -f 'cloudflared.*127\\\\.0\\\\.0\\\\.1:{{HARNESS_PORT}}' || true", shell=True)
 time.sleep(1.0)
 
 env = os.environ.copy()
@@ -1163,8 +1088,8 @@ deadline = time.time() + 45
 while time.time() < deadline:
     try:
         req = urllib.request.Request(
-            f"http://127.0.0.1:{HARNESS_PORT}/api/health",
-            headers={"Authorization": f"Bearer {BRIDGE_API_KEY}"},
+            f"http://127.0.0.1:{{HARNESS_PORT}}/api/health",
+            headers={{"Authorization": f"Bearer {{BRIDGE_API_KEY}}"}},
         )
         with urllib.request.urlopen(req, timeout=3) as r:
             if r.status == 200:
@@ -1179,56 +1104,94 @@ if not ready:
 
 # Verify unauthenticated requests are rejected (401).
 try:
-    urllib.request.urlopen(f"http://127.0.0.1:{HARNESS_PORT}/api/health", timeout=3)
+    urllib.request.urlopen(f"http://127.0.0.1:{{HARNESS_PORT}}/api/health", timeout=3)
     raise RuntimeError("SECURITY ERROR: unauthenticated /api/health succeeded!")
 except urllib.error.HTTPError as e:
-    assert e.code == 401, f"Expected 401 without token, got {e.code}"
+    assert e.code == 401, f"Expected 401 without token, got {{e.code}}"
     print("Harness Auth OK: unauthenticated request rejected with HTTP 401")
 
-# Auto-install cloudflared if Cell 5 was skipped.
-cf_bin = Path("/usr/local/bin/cloudflared")
-if not cf_bin.exists():
-    print("Installing cloudflared...")
-    subprocess.run(
-        [
-            "curl",
-            "-fsSL",
-            "-o",
-            str(cf_bin),
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-        ],
-        check=True,
-    )
-    os.chmod(cf_bin, 0o755)
+# Write persistent tunnel runner script (keeps SSH stdin open after cell returns).
+TUNNEL_RUNNER_SRC = {tunnel_runner_src!r}
+runner_script = Path("/content/harness_tunnel_runner.py")
+runner_script.write_text(TUNNEL_RUNNER_SRC, encoding="utf-8")
 
 pages_origin = "https://christbinea.github.io"
 if GITHUB_PAGES_URL.strip():
     parsed_pages = urllib.parse.urlparse(GITHUB_PAGES_URL.strip())
     if parsed_pages.scheme and parsed_pages.netloc:
-        pages_origin = f"{parsed_pages.scheme}://{parsed_pages.netloc}"
+        pages_origin = f"{{parsed_pages.scheme}}://{{parsed_pages.netloc}}"
 
-def _start_and_verify_harness_tunnel(attempt_num: int) -> tuple[str, bool, Path]:
-    cf_log = Path("/content/harness_tunnel.log")
-    subprocess.run(f"pkill -f 'cloudflared.*127\\.0\\.0\\.1:{HARNESS_PORT}' || true", shell=True)
+URL_PATTERNS = {{
+    "localhost.run": re.compile(r"https://[a-zA-Z0-9.-]+\\.lhr\\.(?:life|rocks)"),
+    "pinggy": re.compile(r"https://[a-zA-Z0-9.-]+\\.(?:pinggy\\.link|pinggy\\.online|pinggy-free\\.link)"),
+    "cloudflared": re.compile(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com"),
+    "ngrok": re.compile(r"https://[a-zA-Z0-9.-]+\\.ngrok(?:-free)?\\.(?:app|dev|io)"),
+}}
+
+def _provider_extra_headers(provider: str) -> dict:
+    if provider == "pinggy":
+        return {{"X-Pinggy-No-Screen": "1"}}
+    if provider == "ngrok":
+        return {{"ngrok-skip-browser-warning": "true"}}
+    return {{}}
+
+def _prepare_provider(provider: str) -> str:
+    if provider == "pinggy":
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pinggy"], check=True)
+    elif provider == "ngrok":
+        tok = (NGROK_AUTHTOKEN or os.environ.get("NGROK_AUTHTOKEN", "")).strip()
+        if not tok:
+            raise RuntimeError("Set NGROK_AUTHTOKEN above when TUNNEL_PROVIDER='ngrok'.")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pyngrok"], check=True)
+    elif provider == "cloudflared":
+        cf_bin = Path("/usr/local/bin/cloudflared")
+        if not cf_bin.exists():
+            print("Installing cloudflared...")
+            subprocess.run(
+                [
+                    "curl",
+                    "-fsSL",
+                    "-o",
+                    str(cf_bin),
+                    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+                ],
+                check=True,
+            )
+            os.chmod(cf_bin, 0o755)
+        return str(cf_bin)
+    return "/usr/local/bin/cloudflared"
+
+def _kill_tunnels() -> None:
+    subprocess.run("pkill -f '/content/harness_tunnel_runner.py' || true", shell=True)
+    subprocess.run("pkill -f 'nokey@localhost.run' || true", shell=True)
+    subprocess.run(f"pkill -f 'cloudflared.*127\\\\.0\\\\.0\\\\.1:{{HARNESS_PORT}}' || true", shell=True)
     time.sleep(0.8)
-    cf_log_fh = open(cf_log, "w", encoding="utf-8")
+
+def _start_and_verify_tunnel(provider: str) -> tuple[str, bool, Path]:
+    cf_log = Path("/content/harness_tunnel.log")
+    _kill_tunnels()
+    cf_log.write_text("", encoding="utf-8")
+    cf_bin_path = _prepare_provider(provider)
+
+    t_env = os.environ.copy()
+    t_env["TUNNEL_LOG"] = str(cf_log)
+    t_env["TUNNEL_PROVIDER"] = provider
+    t_env["HARNESS_PORT"] = str(HARNESS_PORT)
+    t_env["CF_BIN"] = cf_bin_path
+    t_env["NGROK_AUTHTOKEN"] = (NGROK_AUTHTOKEN or os.environ.get("NGROK_AUTHTOKEN", "")).strip()
+    t_env["PYTHONUNBUFFERED"] = "1"
+
     subprocess.Popen(
-        [
-            str(cf_bin),
-            "tunnel",
-            "--no-autoupdate",
-            "--protocol",
-            "http2",
-            "--url",
-            f"http://127.0.0.1:{HARNESS_PORT}",
-        ],
-        stdout=cf_log_fh,
-        stderr=subprocess.STDOUT,
+        [sys.executable, str(runner_script)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=t_env,
         start_new_session=True,
     )
 
+    url_re = URL_PATTERNS[provider]
     url = ""
-    url_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
     t_deadline = time.time() + 45
     while time.time() < t_deadline:
         txt = cf_log.read_text(encoding="utf-8", errors="replace")
@@ -1241,35 +1204,40 @@ def _start_and_verify_harness_tunnel(attempt_num: int) -> tuple[str, bool, Path]
     if not url:
         return "", False, cf_log
 
-    print(f"Verifying public tunnel (attempt {attempt_num}): {url} ...")
+    print(f"Verifying {{provider}} tunnel (Chrome UA + CORS + JSON): {{url}} ...")
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    extra = _provider_extra_headers(provider)
     verified = False
-    for _ in range(15):
+    for _ in range(12):
         try:
+            opt_headers = {{
+                "User-Agent": ua,
+                "Origin": pages_origin,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization",
+                **extra,
+            }}
             opt_req = urllib.request.Request(
-                f"{url}/api/health",
+                f"{{url}}/api/health",
                 method="OPTIONS",
-                headers={
-                    "Origin": pages_origin,
-                    "Access-Control-Request-Method": "GET",
-                    "Access-Control-Request-Headers": "authorization",
-                },
+                headers=opt_headers,
             )
             with urllib.request.urlopen(opt_req, timeout=8) as r_opt:
-                opt_acao = r_opt.headers.get("access-control-allow-origin")
-                if r_opt.status != 200 or not opt_acao:
+                if r_opt.status != 200 or not r_opt.headers.get("access-control-allow-origin"):
                     time.sleep(2)
                     continue
 
-            get_req = urllib.request.Request(
-                f"{url}/api/health",
-                headers={
-                    "Origin": pages_origin,
-                    "Authorization": f"Bearer {BRIDGE_API_KEY}",
-                },
-            )
+            get_headers = {{
+                "User-Agent": ua,
+                "Origin": pages_origin,
+                "Authorization": f"Bearer {{BRIDGE_API_KEY}}",
+                **extra,
+            }}
+            get_req = urllib.request.Request(f"{{url}}/api/health", headers=get_headers)
             with urllib.request.urlopen(get_req, timeout=8) as r_get:
-                get_acao = r_get.headers.get("access-control-allow-origin")
-                if r_get.status == 200 and get_acao:
+                body_text = r_get.read().decode("utf-8", errors="replace")
+                parsed = json.loads(body_text)
+                if r_get.status == 200 and r_get.headers.get("access-control-allow-origin") and parsed.get("ok"):
                     verified = True
                     break
         except Exception:
@@ -1277,52 +1245,74 @@ def _start_and_verify_harness_tunnel(attempt_num: int) -> tuple[str, bool, Path]
         time.sleep(2)
     return url, verified, cf_log
 
-harness_tunnel_url, tunnel_verified, cf_log = _start_and_verify_harness_tunnel(1)
-if not tunnel_verified:
-    print("[WARN] First tunnel failed live HTTPS + CORS verification; retrying once...")
-    harness_tunnel_url, tunnel_verified, cf_log = _start_and_verify_harness_tunnel(2)
+selected = TUNNEL_PROVIDER.strip().lower()
+if selected == "ngrok":
+    provider_order = ["ngrok"]
+else:
+    provider_order = [selected] + [p for p in ("localhost.run", "pinggy", "cloudflared") if p != selected]
+
+active_provider = selected
+harness_tunnel_url = ""
+tunnel_verified = False
+cf_log = Path("/content/harness_tunnel.log")
+
+for cand in provider_order:
+    print(f"\\n--- Starting tunnel via {{cand}} ---")
+    try:
+        u, ok, log_file = _start_and_verify_tunnel(cand)
+        cf_log = log_file
+        if u:
+            active_provider = cand
+            harness_tunnel_url = u
+            tunnel_verified = ok
+        if ok:
+            break
+        print(f"[WARN] {{cand}} did not pass live verification; trying next provider...")
+    except Exception as exc:
+        print(f"[WARN] {{cand}} failed to start ({{exc}}); trying next provider...")
 
 if not harness_tunnel_url:
     print(cf_log.read_text(encoding="utf-8", errors="replace")[-2000:])
-    raise RuntimeError("Failed to obtain trycloudflare.com URL for Full Harness.")
+    raise RuntimeError("Failed to obtain a public HTTPS tunnel URL on all providers.")
 
 if not tunnel_verified:
-    print("[WARN] Tunnel URL acquired, but live HTTPS + CORS verification timed out:")
+    print("[WARN] Tunnel URL acquired, but live HTTPS + CORS + JSON verification timed out:")
     print(cf_log.read_text(encoding="utf-8", errors="replace")[-1500:])
 
 pages_base = GITHUB_PAGES_URL.strip().rstrip("/")
 if pages_base:
     pages_base += "/"
-full_hash = urllib.parse.urlencode({"backend": harness_tunnel_url, "token": BRIDGE_API_KEY, "ui": "full"})
-simple_hash = urllib.parse.urlencode({"backend": harness_tunnel_url, "token": BRIDGE_API_KEY, "ui": "simple"})
+full_hash = urllib.parse.urlencode({{"backend": harness_tunnel_url, "token": BRIDGE_API_KEY, "ui": "full"}})
+simple_hash = urllib.parse.urlencode({{"backend": harness_tunnel_url, "token": BRIDGE_API_KEY, "ui": "simple"}})
 
 bar = "=" * 72
 print(bar)
-print("  QWEN HARNESS — FULL MOBILE & WEB HARNESS READY (OPTION B)")
+print("  QWEN HARNESS — GITHUB PAGES READY (LAPTOP & PHONE)")
 print(bar)
-print(f"Harness Backend URL : {harness_tunnel_url}")
-print(f"Access Token        : {BRIDGE_API_KEY}")
-print(f"Tunnel Status       : {'Verified Online (HTTPS + CORS OK)' if tunnel_verified else 'Warning (check /content/harness_tunnel.log)'}")
-print(f"Workspace           : {ws_dir}")
+print(f"Tunnel Provider     : {{active_provider}}")
+print(f"Harness Backend URL : {{harness_tunnel_url}}")
+print(f"Access Token        : {{BRIDGE_API_KEY}}")
+print(f"Tunnel Status       : {{'Verified Online (HTTPS + CORS + JSON OK)' if tunnel_verified else 'Warning (check /content/harness_tunnel.log)'}}")
+print(f"Workspace           : {{ws_dir}}")
 if pages_base:
     print(bar)
-    print(f"1-Tap Phone Link (Simple Mode):\n  {pages_base}#{simple_hash}")
-    print(f"\n1-Tap Phone Link (Full Harness Mode):\n  {pages_base}#{full_hash}")
+    print(f"1-Tap Link (Full Harness Mode — Laptop):\\n  {{pages_base}}#{{full_hash}}")
+    print(f"\\n1-Tap Link (Simple Mode — Phone):\\n  {{pages_base}}#{{simple_hash}}")
     try:
         import qrcode
         qr = qrcode.QRCode(border=1)
-        qr.add_data(f"{pages_base}#{simple_hash}")
+        qr.add_data(f"{{pages_base}}#{{simple_hash}}")
         qr.print_ascii(invert=True)
     except Exception:
         pass
 else:
     print(bar)
-    print("Tip: Set GITHUB_PAGES_URL above to print a 1-tap Magic Link for your phone.")
+    print("Tip: Set GITHUB_PAGES_URL above to print a 1-tap Magic Link for Laptop & Phone.")
 print(bar)
 '''
 
-    cell7_trellis = r'''
-# @title 7. (Optional — 3D Studio) Install & Pre-Cache microsoft/TRELLIS.2-4B
+    cell6_trellis = r'''
+# @title 6. (Optional — 3D Studio) Install & Pre-Cache microsoft/TRELLIS.2-4B
 INSTALL_TRELLIS2 = True  # @param {type:"boolean"}
 PRECACHE_TRELLIS2_WEIGHTS = False  # @param {type:"boolean"}
 HF_TOKEN = ""  # @param {type:"string"}
@@ -2104,9 +2094,8 @@ if INSTALL_TRELLIS2 and not installed_ok:
             _code_cell(cell2_download),
             _code_cell(cell3_llama),
             _code_cell(cell4_bridge),
-            _code_cell(cell5_tunnel),
-            _code_cell(cell6_harness),
-            _code_cell(cell7_trellis),
+            _code_cell(cell5_harness),
+            _code_cell(cell6_trellis),
         ],
     }
     return notebook
@@ -2147,6 +2136,8 @@ def validate_notebook(nb: dict) -> None:
                     elif target_name == "SUPERVISOR_SRC":
                         ast.parse(node.value.value, filename="embedded_bridge_supervisor.py")
 
+    if code_cells != 6:
+        raise AssertionError(f"Expected exactly 6 code cells, got {code_cells}")
     combined = "\n".join(all_code_parts)
     required_markers = [
         "b13005",
@@ -2195,6 +2186,9 @@ def validate_notebook(nb: dict) -> None:
         "pozzettiandrea.github.io/cuda-wheels",
         "trellis2_venv",
         "_resolve_worker_python",
+        "nokey@localhost.run",
+        "x:passpreflight",
+        "harness_tunnel_runner.py",
     ]
     missing = [m for m in required_markers if m not in combined]
     if missing:

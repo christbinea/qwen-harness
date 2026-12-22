@@ -1647,7 +1647,7 @@ class Trellis2Engine:
         except ImportError as exc:
             raise RuntimeError(
                 f"microsoft/TRELLIS.2 failed to import ({type(exc).__name__}: {exc}). "
-                "Run the latest Cell 7 in Qwen_Harness_Colab_GPU.ipynb (and restart Cell 4 if you updated the notebook) "
+                "Run the latest Cell 6 in Qwen_Harness_Colab_GPU.ipynb (and restart Cell 4 if you updated the notebook) "
                 "so trellis2, o_voxel, cumesh, flex_gemm, nvdiffrast, utils3d, and flash_attn/xformers are all installed."
             ) from exc
 
@@ -1666,7 +1666,7 @@ class Trellis2Engine:
                 raise RuntimeError(
                     "Access denied downloading a gated dependency for microsoft/TRELLIS.2-4B "
                     "(facebook/dinov3-vitl16-pretrain-lvd1689m or briaai/RMBG-2.0). "
-                    "Accept the model terms on Hugging Face and paste your HF_TOKEN in Colab Cell 7."
+                    "Accept the model terms on Hugging Face and paste your HF_TOKEN in Colab Cell 6."
                 ) from exc
             raise
 
@@ -1772,7 +1772,7 @@ class Trellis2Engine:
                     except Exception as rembg_exc:
                         raise RuntimeError(
                             "Background removal failed (briaai/RMBG-2.0 is gated). "
-                            "Accept its terms on Hugging Face and set HF_TOKEN in Colab Cell 7, "
+                            "Accept its terms on Hugging Face and set HF_TOKEN in Colab Cell 6, "
                             "or disable 'Auto remove background' with a transparent PNG."
                         ) from rembg_exc
                 else:
@@ -1944,7 +1944,7 @@ class IsolatedTrellisWorker:
 
         self.unload()
 
-        # Re-read trellis_info.json dynamically in case Cell 7 ran after bridge startup.
+        # Re-read trellis_info.json dynamically in case Cell 6 ran after bridge startup.
         info = _read_json_file("/content/trellis_info.json")
         repo_id = str(info.get("model_id") or self.config.trellis_repo_id or TRELLIS_REPO_ID)
         code_dir = str(info.get("repo_dir") or self.config.trellis_code_dir or TRELLIS_LOCAL_REPO_DIR)

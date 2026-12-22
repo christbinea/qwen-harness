@@ -121,6 +121,23 @@ function getAuthHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+function getTunnelHeaders(targetUrl?: string): Record<string, string> {
+  const raw = (targetUrl ?? getRemoteBackendConfig().url).trim();
+  if (!raw) return {};
+  try {
+    const host = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`).hostname.toLowerCase();
+    if (host.includes('pinggy')) {
+      return { 'X-Pinggy-No-Screen': '1' };
+    }
+    if (host.includes('ngrok')) {
+      return { 'ngrok-skip-browser-warning': 'true' };
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+  return {};
+}
+
 export function normalizeRemoteBackendInput(
   rawUrl: string,
   rawToken: string,
@@ -165,7 +182,10 @@ export async function testBackendConnection(
 }> {
   const { url: cleanUrl, token: cleanToken } = normalizeRemoteBackendInput(url, token);
   const target = `${cleanUrl}/api/health`;
-  const headers: Record<string, string> = cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {};
+  const headers: Record<string, string> = {
+    ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
+    ...getTunnelHeaders(cleanUrl),
+  };
 
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -188,7 +208,7 @@ export async function testBackendConnection(
               normalizedUrl: cleanUrl,
               normalizedToken: cleanToken,
               error:
-                'That URL looks like Colab Cell 5 (GPU Bridge on port 18000), not Cell 6 (Full Harness on port 18100). Copy the Harness Backend URL or 1-Tap Magic Link from Cell 6.',
+                'That URL looks like a raw GPU Bridge (port 18000), not the Full Harness backend (port 18100). Copy the Harness Backend URL or 1-Tap Magic Link from Colab Cell 5.',
             };
           }
         } catch {
@@ -226,8 +246,8 @@ export async function testBackendConnection(
     normalizedToken: cleanToken,
     error:
       `Failed to fetch — could not reach ${cleanUrl}. ` +
-      'Make sure Colab Cell 6 is still running (re-run Cell 6 for a fresh link), ' +
-      'wait 5 seconds for Cloudflare DNS, or if your ISP blocks trycloudflare.com switch DNS to 1.1.1.1 / Cloudflare WARP.' +
+      'Make sure Colab Cell 5 is still running (re-run Cell 5 for a fresh link), ' +
+      'or switch TUNNEL_PROVIDER in Cell 5 (localhost.run / pinggy / ngrok / cloudflared).' +
       (rawMsg && rawMsg.toLowerCase() !== 'failed to fetch' ? ` (${rawMsg})` : ''),
   };
 }
@@ -237,6 +257,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     headers: {
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
       ...getAuthHeaders(),
+      ...getTunnelHeaders(),
       ...(init?.headers ?? {}),
     },
     ...init,
@@ -532,6 +553,7 @@ export async function streamChat(
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
       ...getAuthHeaders(),
+      ...getTunnelHeaders(),
     },
     body: JSON.stringify(options),
     signal,
@@ -1155,7 +1177,7 @@ export async function streamTerminalCommand(
 ): Promise<void> {
   const res = await fetch(apiUrl('/api/terminal/stream'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+    headers: { 'Content-Type': 'application/json', ...getAuthHeaders(), ...getTunnelHeaders() },
     body: JSON.stringify({ command, cwd }),
     signal,
   });
@@ -1417,7 +1439,7 @@ export function delete3DModel(modelId: string): Promise<{ ok: boolean }> {
 
 export async function fetchBinaryArrayBuffer(url: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   const res = await fetch(resolveMediaUrl(url), {
-    headers: { ...getAuthHeaders() },
+    headers: { ...getAuthHeaders(), ...getTunnelHeaders() },
     signal,
   });
   if (!res.ok) {

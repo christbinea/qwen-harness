@@ -196,8 +196,8 @@ export function ComputeView({
                 </h2>
                 <p className="text-[12.5px] m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
                   {hostedOnPages
-                    ? 'You are on GitHub Pages. Connect to your Google Colab Cell 6 tunnel URL to run the full harness from your phone.'
-                    : 'Optional: connect this UI to a remote Colab Cell 6 harness backend, or leave blank to use your local PC.'}
+                    ? 'You are on GitHub Pages. Connect to your Google Colab Cell 5 tunnel URL to use Qwen Harness from your laptop or phone.'
+                    : 'Optional: connect this UI to a remote Colab Cell 5 harness backend, or leave blank to use your local PC.'}
                 </p>
               </div>
               {onUiExperienceChange && (
@@ -239,8 +239,8 @@ export function ComputeView({
                 }}
               >
                 <div className="font-medium" style={{ color: 'var(--ink)' }}>Quick setup (30 seconds):</div>
-                <div>1. Run your Colab notebook through <strong>Cell 6</strong>.</div>
-                <div>2. Tap the printed <strong>1-Tap Phone Magic Link</strong> (or paste URL &amp; token below).</div>
+                <div>1. Run your Colab notebook through <strong>Cell 5</strong>.</div>
+                <div>2. Tap the printed <strong>1-Tap Link</strong> for Laptop (Full) or Phone (Simple), or paste URL &amp; token below.</div>
                 <div>3. Use <strong>Simple</strong> for clean phone chat/images, or <strong>Full</strong> for files, terminal, and tools.</div>
               </div>
             )}
@@ -248,14 +248,14 @@ export function ComputeView({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label htmlFor="remote-harness-url" className="block text-[12px]" style={{ color: 'var(--muted)' }}>
-                  Remote Harness URL (Colab Cell 6)
+                  Remote Harness URL (Colab Cell 5)
                 </label>
                 <input
                   id="remote-harness-url"
                   type="url"
                   value={remoteUrl}
                   onChange={(e) => setRemoteUrl(e.target.value)}
-                  placeholder="https://xxxx.trycloudflare.com"
+                  placeholder="https://xxxx.app.lhr.life"
                   className="field-input font-mono-code !text-[12.5px]"
                 />
               </div>
@@ -476,7 +476,7 @@ export function ComputeView({
                           ? 'Loaded'
                           : gpuStatus?.trellis_installed
                             ? 'Standby'
-                            : 'Cell 7'}
+                            : 'Cell 6'}
                       </span>
                     </div>
                     <div className="font-mono-code text-[13px] truncate" style={{ color: 'var(--ink)' }}>

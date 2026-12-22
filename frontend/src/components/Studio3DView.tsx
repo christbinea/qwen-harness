@@ -282,7 +282,7 @@ export function Studio3DView({
                 ? 'TRELLIS.2 ready'
                 : gpuStatus?.trellis_installed
                   ? 'Standby'
-                  : 'Run Cell 7'
+                  : 'Run Cell 6'
               : 'GPU offline'}
           </button>
           <button
@@ -770,7 +770,7 @@ export function Studio3DView({
                   color: 'var(--muted)',
                 }}
               >
-                No 3D assets yet. Run Cell 7 in Colab, upload an image on the left, and click Generate 3D mesh.
+                No 3D assets yet. Run Cell 6 in Colab, upload an image on the left, and click Generate 3D mesh.
               </div>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">

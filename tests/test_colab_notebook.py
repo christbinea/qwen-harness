@@ -581,13 +581,13 @@ def test_notebook_cell4_supervisor_and_cell5_autostart() -> None:
     assert sup_src is not None, "Could not extract SUPERVISOR_SRC constant from Cell 4"
     ast.parse(sup_src, filename="bridge_supervisor.py")
 
-    # Cell 5: checks /api/gpu/status before cloudflared and auto-starts bridge/supervisor if down
+    # Cell 5: checks /api/gpu/status before launching tunnel and auto-starts bridge/supervisor if down
     assert "/api/gpu/status" in cell5
     assert "_check_local_bridge" in cell5
     assert "bridge_supervisor.py" in cell5
-    assert "cloudflared" in cell5
-    assert cell5.index("_check_local_bridge") < cell5.index("cloudflared"), (
-        "Cell 5 must verify/auto-start local GPU bridge before starting cloudflared"
+    assert "harness_tunnel_runner.py" in cell5
+    assert cell5.index("_check_local_bridge") < cell5.index("harness_tunnel_runner.py"), (
+        "Cell 5 must verify/auto-start local GPU bridge before starting public tunnel"
     )
 
 
@@ -854,16 +854,16 @@ def test_cell2_supports_split_gguf_shards() -> None:
 
 
 def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
-    """Verify Cell 7 installs microsoft/TRELLIS.2-4B and gpu_bridge exposes /v1/3d/jobs."""
+    """Verify Cell 6 (index 5) installs microsoft/TRELLIS.2-4B and gpu_bridge exposes /v1/3d/jobs."""
     nb = _load_notebook()
     code_cells = [
         "".join(c["source"]) if isinstance(c["source"], list) else str(c["source"])
         for c in nb["cells"]
         if c.get("cell_type") == "code"
     ]
-    assert len(code_cells) >= 7, f"Expected at least 7 code cells, got {len(code_cells)}"
-    cell7 = code_cells[6]
-    ast.parse(_clean_cell_source_for_ast(cell7), filename="cell_7_trellis")
+    assert len(code_cells) == 6, f"Expected exactly 6 code cells, got {len(code_cells)}"
+    cell6_trellis = code_cells[5]
+    ast.parse(_clean_cell_source_for_ast(cell6_trellis), filename="cell_6_trellis")
 
     for marker in (
         "microsoft/TRELLIS.2-4B",
@@ -890,7 +890,7 @@ def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
         "python_bin",
         "transformers==4.57.3",
     ):
-        assert marker in cell7, f"Cell 7 missing expected marker: {marker}"
+        assert marker in cell6_trellis, f"Cell 6 (TRELLIS.2) missing expected marker: {marker}"
 
     bridge_text = GPU_BRIDGE_PATH.read_text(encoding="utf-8")
     for marker in (
@@ -916,12 +916,12 @@ def test_cell7_wheel_matcher_respects_torch_boundary() -> None:
         for c in nb["cells"]
         if c.get("cell_type") == "code"
     ]
-    cell7_src = code_cells[6]
-    tree = ast.parse(_clean_cell_source_for_ast(cell7_src), filename="cell_7_trellis")
+    cell6_src = code_cells[5]
+    tree = ast.parse(_clean_cell_source_for_ast(cell6_src), filename="cell_6_trellis")
     fn_node = next(
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_pick_matching_wheel_urls"
     )
-    fn_src = ast.get_source_segment(cell7_src, fn_node)
+    fn_src = ast.get_source_segment(cell6_src, fn_node)
     assert fn_src is not None
     ns: dict[str, object] = {"re": _re, "urllib": type("_U", (), {"parse": _urlparse})()}
     exec(fn_src, ns)  # noqa: S102
@@ -994,10 +994,15 @@ def test_harness_cors_wraps_auth_errors_and_cell6_hardened(tmp_path: Path) -> No
         for c in nb["cells"]
         if c.get("cell_type") == "code"
     ]
-    cell6 = code_cells[5]
-    ast.parse(_clean_cell_source_for_ast(cell6), filename="cell_6_harness")
+    assert len(code_cells) == 6
+    cell5 = code_cells[4]
+    ast.parse(_clean_cell_source_for_ast(cell5), filename="cell_5_harness")
     for marker in (
+        "nokey@localhost.run",
+        "x:passpreflight",
         "cloudflared-linux-amd64",
+        "pyngrok",
+        "harness_tunnel_runner.py",
         "--protocol",
         "http2",
         "access-control-allow-origin",
@@ -1005,7 +1010,7 @@ def test_harness_cors_wraps_auth_errors_and_cell6_hardened(tmp_path: Path) -> No
         "qrcode",
         "_check_local_bridge",
     ):
-        assert marker in cell6, f"Cell 6 missing reliability marker: {marker}"
+        assert marker in cell5, f"Cell 5 missing reliability marker: {marker}"
 
 
 
