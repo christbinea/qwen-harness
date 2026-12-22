@@ -262,6 +262,13 @@ def compact_messages_to_budget(
     if estimate_request_tokens(msgs, tools) <= input_budget:
         return msgs, True
 
+    # Pass 3b: Under tight budgets (e.g. large tool schema + 8K ctx), fold down to [system, summary, latest_user].
+    if len(msgs) > 3 and msgs[-1].get("role") == "user":
+        summary_text = _build_compacted_summary(msgs[1:-1], max_chars=400 if aggressive else 650)
+        msgs = [msgs[0], {"role": "user", "content": summary_text}, msgs[-1]]
+        if estimate_request_tokens(msgs, tools) <= input_budget:
+            return msgs, True
+
     # Trim oversized non-system text messages if still over budget.
     for idx in range(1, len(msgs)):
         content = msgs[idx].get("content")
