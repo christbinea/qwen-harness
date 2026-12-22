@@ -125,6 +125,7 @@ export interface Model3DJobRecord {
   status: 'queued' | 'running' | 'done' | 'error' | string;
   stage: string;
   elapsed_s?: number;
+  source_url?: string | null;
   model?: Generated3DModelItem | null;
   error?: string | null;
 }

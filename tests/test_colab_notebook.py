@@ -561,33 +561,37 @@ def test_notebook_cell4_supervisor_and_cell5_autostart() -> None:
     ]
     assert len(code_cells) >= 5, f"Expected at least 5 code cells, got {len(code_cells)}"
 
-    cell4 = code_cells[3]
-    cell5 = code_cells[4]
+    cell4_trellis = code_cells[3]
+    cell5_bridge = code_cells[4]
+    cell6_harness = code_cells[5]
 
-    # Cell 4: supervisor script written, launched, and contains restart loop
-    assert "bridge_supervisor.py" in cell4
-    assert "SUPERVISOR_SRC" in cell4
-    assert "while not _stopping" in cell4
-    assert "gpu_bridge.py" in cell4
+    # Cell 5 (GPU Bridge): supervisor script written, launched, and contains restart loop
+    assert "bridge_supervisor.py" in cell5_bridge
+    assert "SUPERVISOR_SRC" in cell5_bridge
+    assert "while not _stopping" in cell5_bridge
+    assert "gpu_bridge.py" in cell5_bridge
 
-    # Extract SUPERVISOR_SRC string literal from Cell 4 AST and verify it parses cleanly too
-    tree = ast.parse(_clean_cell_source_for_ast(cell4))
+    # Extract SUPERVISOR_SRC string literal from Cell 5 AST and verify it parses cleanly too
+    tree = ast.parse(_clean_cell_source_for_ast(cell5_bridge))
     sup_src = None
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and tgt.id == "SUPERVISOR_SRC" and isinstance(node.value, ast.Constant):
                     sup_src = str(node.value.value)
-    assert sup_src is not None, "Could not extract SUPERVISOR_SRC constant from Cell 4"
+    assert sup_src is not None, "Could not extract SUPERVISOR_SRC constant from Cell 5"
     ast.parse(sup_src, filename="bridge_supervisor.py")
 
-    # Cell 5: checks /api/gpu/status before launching tunnel and auto-starts bridge/supervisor if down
-    assert "/api/gpu/status" in cell5
-    assert "_check_local_bridge" in cell5
-    assert "bridge_supervisor.py" in cell5
-    assert "harness_tunnel_runner.py" in cell5
-    assert cell5.index("_check_local_bridge") < cell5.index("harness_tunnel_runner.py"), (
-        "Cell 5 must verify/auto-start local GPU bridge before starting public tunnel"
+    # Cell 4 (TRELLIS.2) must run before Cell 5 (GPU Bridge) for 1-click Run All
+    assert "microsoft/TRELLIS.2-4B" in cell4_trellis
+
+    # Cell 6 (Full Harness): checks /api/gpu/status before launching tunnel and auto-starts bridge/supervisor if down
+    assert "/api/gpu/status" in cell6_harness
+    assert "_check_local_bridge" in cell6_harness
+    assert "bridge_supervisor.py" in cell6_harness
+    assert "harness_tunnel_runner.py" in cell6_harness
+    assert cell6_harness.index("_check_local_bridge") < cell6_harness.index("harness_tunnel_runner.py"), (
+        "Cell 6 must verify/auto-start local GPU bridge before starting public tunnel"
     )
 
 
@@ -854,7 +858,7 @@ def test_cell2_supports_split_gguf_shards() -> None:
 
 
 def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
-    """Verify Cell 6 (index 5) installs microsoft/TRELLIS.2-4B and gpu_bridge exposes /v1/3d/jobs."""
+    """Verify Cell 4 (index 3) installs & pre-caches microsoft/TRELLIS.2-4B and gpu_bridge exposes /v1/3d/jobs."""
     nb = _load_notebook()
     code_cells = [
         "".join(c["source"]) if isinstance(c["source"], list) else str(c["source"])
@@ -862,8 +866,8 @@ def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
         if c.get("cell_type") == "code"
     ]
     assert len(code_cells) == 6, f"Expected exactly 6 code cells, got {len(code_cells)}"
-    cell6_trellis = code_cells[5]
-    ast.parse(_clean_cell_source_for_ast(cell6_trellis), filename="cell_6_trellis")
+    cell4_trellis = code_cells[3]
+    ast.parse(_clean_cell_source_for_ast(cell4_trellis), filename="cell_4_trellis")
 
     for marker in (
         "microsoft/TRELLIS.2-4B",
@@ -889,8 +893,11 @@ def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
         "trellis2_venv",
         "python_bin",
         "transformers==4.57.3",
+        "PRECACHE_TRELLIS2_WEIGHTS = True",
+        "ZhengPeng7/BiRefNet",
+        "dinov3-vitl16-pretrain-lvd1689m",
     ):
-        assert marker in cell6_trellis, f"Cell 6 (TRELLIS.2) missing expected marker: {marker}"
+        assert marker in cell4_trellis, f"Cell 4 (TRELLIS.2) missing expected marker: {marker}"
 
     bridge_text = GPU_BRIDGE_PATH.read_text(encoding="utf-8")
     for marker in (
@@ -916,12 +923,12 @@ def test_cell7_wheel_matcher_respects_torch_boundary() -> None:
         for c in nb["cells"]
         if c.get("cell_type") == "code"
     ]
-    cell6_src = code_cells[5]
-    tree = ast.parse(_clean_cell_source_for_ast(cell6_src), filename="cell_6_trellis")
+    cell4_src = code_cells[3]
+    tree = ast.parse(_clean_cell_source_for_ast(cell4_src), filename="cell_4_trellis")
     fn_node = next(
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_pick_matching_wheel_urls"
     )
-    fn_src = ast.get_source_segment(cell6_src, fn_node)
+    fn_src = ast.get_source_segment(cell4_src, fn_node)
     assert fn_src is not None
     ns: dict[str, object] = {"re": _re, "urllib": type("_U", (), {"parse": _urlparse})()}
     exec(fn_src, ns)  # noqa: S102
@@ -995,8 +1002,8 @@ def test_harness_cors_wraps_auth_errors_and_cell6_hardened(tmp_path: Path) -> No
         if c.get("cell_type") == "code"
     ]
     assert len(code_cells) == 6
-    cell5 = code_cells[4]
-    ast.parse(_clean_cell_source_for_ast(cell5), filename="cell_5_harness")
+    cell6 = code_cells[5]
+    ast.parse(_clean_cell_source_for_ast(cell6), filename="cell_6_harness")
     for marker in (
         "nokey@localhost.run",
         "x:passpreflight",
@@ -1010,7 +1017,7 @@ def test_harness_cors_wraps_auth_errors_and_cell6_hardened(tmp_path: Path) -> No
         "qrcode",
         "_check_local_bridge",
     ):
-        assert marker in cell5, f"Cell 5 missing reliability marker: {marker}"
+        assert marker in cell6, f"Cell 6 missing reliability marker: {marker}"
 
 
 

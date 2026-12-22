@@ -64,7 +64,7 @@ Self-contained Colab GPU backend powering **Qwen Harness** on **GitHub Pages** (
 ### Models Hosted
 1. **LLM (Chat, Thinking & Tool Calling):** [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) via `ggml-org/llama.cpp` (`b13005` CUDA 12.8 prebuilt binary with automatic source-build fallback) on private loopback port `18080`.
 2. **Image Generation & Image Editing:** [`chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized`](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized) (quantized transformer + **4-step Turbo LoRA** `chatrlabs-omni-turbo-4step-fp32.safetensors`) paired with base [`Qwen/Qwen-Image-2.1`](https://huggingface.co/Qwen/Qwen-Image-2.1) text encoder (`Qwen3-VL-8B`), processor, and VAE via Diffusers `QwenImage21Pipeline`.
-3. **Image-to-3D (PBR GLB Assets — Cell 6):** [`microsoft/TRELLIS.2-4B`](https://huggingface.co/microsoft/TRELLIS.2-4B) (`o_voxel.postprocess.to_glb`) running in its own isolated Python 3.12 virtualenv (`/content/trellis2_venv`) with automatic `low_vram` offloading on L4 (24 GB) / T4 (15 GB).
+3. **Image-to-3D (PBR GLB Assets — Cell 4):** [`microsoft/TRELLIS.2-4B`](https://huggingface.co/microsoft/TRELLIS.2-4B) (`o_voxel.postprocess.to_glb`) running in its own isolated Python 3.12 virtualenv (`/content/trellis2_venv`) with automatic `low_vram` offloading on L4 (24 GB) / T4 (15 GB) and automatic open-source `ZhengPeng7/BiRefNet` fallback.
 
 ### Automatic VRAM, Context & Quantization Strategy
 | Colab GPU | VRAM | Qwen4-35B-A3B GGUF | LLM Context Ladder (`-np 1 -ctk q4_0 -ctv q4_0`) | Qwen-Image-2.1 Transformer + Text Encoder | Residency Mode |
@@ -74,9 +74,11 @@ Self-contained Colab GPU backend powering **Qwen Harness** on **GitHub Pages** (
 | **L4 (Primary)** | 24 GB | `AD-IQ3_S` | `65536` -> `32768` -> `16384` | `NF4-bnb` (3.67 GB) + **4-bit NF4 TE** (~10 GB CUDA) | Auto-swap (isolated worker) |
 | **T4** | 15 GB | `AD-IQ2_XS` | `32768` -> `16384` -> `8192` | `NF4-bnb` + **4-bit TE freed pre-denoise** + VAE slicing + 0.75x OOM retry | Auto-swap (isolated worker) |
 
-> **Reliability:** `Qwen-Image-2.1` runs inside a subprocess-isolated child worker (reclaiming 100% VRAM on unload and keeping `gpu_bridge.py` online even if image inference fails), image jobs use timeout-proof async polling (`/v1/images/jobs`), and Cell 4 runs a lightweight auto-restart supervisor checked automatically by Cell 5.
+> **One-time 3D Setup (for hands-free Run All):**
+> 1. Click **Agree and access repository** on [`facebook/dinov3-vitl16-pretrain-lvd1689m`](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m).
+> 2. In Colab left sidebar -> **Secrets (key icon)** -> add `HF_TOKEN` with your Hugging Face token and toggle **Notebook access** ON.
 
-> **How to use:** Select **Runtime -> Change runtime type -> L4 GPU** (or A100 / T4), run **Cells 1–5**, and click the printed **1-Tap Link** for Laptop (`Full Harness Mode`) or Phone (`Simple Mode`). Run **Cell 6** once if you want **3D Studio** (`microsoft/TRELLIS.2-4B`).
+> **How to use:** Select **Runtime -> Change runtime type -> L4 GPU** (or A100 / T4), click **Runtime -> Run all**, wait for **Cell 6** to print your **1-Tap Links** for Laptop (`Full Harness Mode`) and Phone (`Simple Mode`), and click the link!
 """
 
     cell1_setup = '''
@@ -708,7 +710,7 @@ if __name__ == "__main__":
 '''
 
     cell4_bridge = f'''
-# @title 4. Deploy & Start Unified FastAPI GPU Bridge (127.0.0.1:18000, Supervised & Bearer-Locked)
+# @title 5. Deploy & Start Unified FastAPI GPU Bridge (127.0.0.1:18000, Supervised & Bearer-Locked)
 import json
 import os
 import secrets
@@ -912,7 +914,7 @@ if __name__ == "__main__":
 '''
 
     cell5_harness = f'''
-# @title 5. Start Full Harness Backend & Public Magic Link (GitHub Pages — Laptop & Phone)
+# @title 6. Start Full Harness Backend & Public Magic Link (GitHub Pages — Laptop & Phone)
 GITHUB_REPO_URL = "https://github.com/christbinea/qwen-harness.git"  # @param {{type:"string"}}
 GITHUB_PAGES_URL = "https://christbinea.github.io/qwen-harness/"  # @param {{type:"string"}}
 TUNNEL_PROVIDER = "localhost.run"  # @param ["localhost.run", "pinggy", "cloudflared", "ngrok"]
@@ -984,7 +986,7 @@ auth_info = (
 BRIDGE_PORT = int(globals().get("BRIDGE_PORT") or bridge_info.get("bridge_port", 18000))
 BRIDGE_API_KEY = globals().get("BRIDGE_API_KEY") or auth_info.get("api_key", "")
 if not BRIDGE_API_KEY:
-    raise RuntimeError("BRIDGE_API_KEY not found. Run Cell 4 first.")
+    raise RuntimeError("BRIDGE_API_KEY not found. Run Cell 5 first.")
 
 def _check_local_bridge(port: int, api_key: str) -> bool:
     try:
@@ -1028,7 +1030,7 @@ if not _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
         else:
             print("[WARN] GPU Bridge did not come up within 45s; continuing with Full Harness boot.")
     else:
-        print("[WARN] /content/gpu_bridge.py not found; run Cell 4 so GPU endpoints work.")
+        print("[WARN] /content/gpu_bridge.py not found; run Cell 5 so GPU endpoints work.")
 
 data_dir = Path("/content/harness_data")
 data_dir.mkdir(parents=True, exist_ok=True)
@@ -1312,9 +1314,9 @@ print(bar)
 '''
 
     cell6_trellis = r'''
-# @title 6. (Optional — 3D Studio) Install & Pre-Cache microsoft/TRELLIS.2-4B
+# @title 4. Install & Pre-Cache microsoft/TRELLIS.2-4B (3D Studio)
 INSTALL_TRELLIS2 = True  # @param {type:"boolean"}
-PRECACHE_TRELLIS2_WEIGHTS = False  # @param {type:"boolean"}
+PRECACHE_TRELLIS2_WEIGHTS = True  # @param {type:"boolean"}
 HF_TOKEN = ""  # @param {type:"string"}
 
 import importlib.util
@@ -2022,20 +2024,63 @@ if INSTALL_TRELLIS2:
         print(f"\n[ERROR] TRELLIS.2 verification failed:\n{verify_error}")
 
 if PRECACHE_TRELLIS2_WEIGHTS and installed_ok:
-    print(f"\n=== Pre-caching {TRELLIS_MODEL_ID} weights ===")
+    print(f"\n=== Pre-caching {TRELLIS_MODEL_ID} & helper weights ===")
     subprocess.run(
         [
             str(TRELLIS_PYTHON),
             "-c",
             (
                 "from huggingface_hub import snapshot_download; "
-                f"snapshot_download(repo_id={TRELLIS_MODEL_ID!r}, token={token or None!r})"
+                f"snapshot_download(repo_id={TRELLIS_MODEL_ID!r}, token={token or None!r}); "
+                "snapshot_download(repo_id='microsoft/TRELLIS-image-large', "
+                "allow_patterns=['ckpts/ss_dec_conv3d_16l8_fp16*'], "
+                f"token={token or None!r}); "
+                f"snapshot_download(repo_id='ZhengPeng7/BiRefNet', token={token or None!r})"
             ),
         ],
         env=_clean_env(),
         check=True,
     )
-    print(f"Pre-cached {TRELLIS_MODEL_ID}.")
+    print(f"Pre-cached {TRELLIS_MODEL_ID}, TRELLIS-image-large decoder, and ZhengPeng7/BiRefNet.")
+
+    # Check gated facebook/dinov3-vitl16-pretrain-lvd1689m non-fatally so Run All continues to Cells 5 & 6.
+    dinov3_repo = "facebook/dinov3-vitl16-pretrain-lvd1689m"
+    dinov3_ok = False
+    try:
+        headers = {"User-Agent": "qwen-harness-colab"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(
+            f"https://huggingface.co/{dinov3_repo}/resolve/main/config.json",
+            headers=headers,
+            method="HEAD",
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            dinov3_ok = r.status == 200
+    except urllib.error.HTTPError as exc:
+        print(
+            f"\n[WARN] Hugging Face returned HTTP {exc.code} for gated {dinov3_repo}.\n"
+            f"       1) Visit https://huggingface.co/{dinov3_repo} and click 'Agree and access repository'.\n"
+            "       2) Store your HF token in Colab Secrets (key icon -> Name: HF_TOKEN -> Notebook access ON).\n"
+            "       Run All will continue to Cells 5 & 6 so Chat & Image Studio stay online."
+        )
+    except Exception as exc:
+        print(f"\n[WARN] Could not check {dinov3_repo} access ({exc}).")
+
+    if dinov3_ok:
+        subprocess.run(
+            [
+                str(TRELLIS_PYTHON),
+                "-c",
+                (
+                    "from huggingface_hub import snapshot_download; "
+                    f"snapshot_download(repo_id={dinov3_repo!r}, token={token or None!r})"
+                ),
+            ],
+            env=_clean_env(),
+            check=True,
+        )
+        print(f"Pre-cached {dinov3_repo}.")
 
 trellis_info = {
     "installed": bool(installed_ok),
@@ -2056,13 +2101,6 @@ trellis_info = {
 }
 Path("/content/trellis_info.json").write_text(json.dumps(trellis_info, indent=2), encoding="utf-8")
 print("Wrote /content/trellis_info.json")
-
-bridge_file = Path("/content/gpu_bridge.py")
-if installed_ok and bridge_file.exists() and "_resolve_worker_python" not in bridge_file.read_text(encoding="utf-8", errors="ignore"):
-    print(
-        "\n[TIP] Re-run Cell 4 once so the running GPU Bridge picks up the isolated "
-        f"TRELLIS.2 Python 3.12 venv ({TRELLIS_PYTHON})."
-    )
 
 if INSTALL_TRELLIS2 and not installed_ok:
     raise RuntimeError(
@@ -2093,9 +2131,9 @@ if INSTALL_TRELLIS2 and not installed_ok:
             _code_cell(cell1_setup),
             _code_cell(cell2_download),
             _code_cell(cell3_llama),
+            _code_cell(cell6_trellis),
             _code_cell(cell4_bridge),
             _code_cell(cell5_harness),
-            _code_cell(cell6_trellis),
         ],
     }
     return notebook

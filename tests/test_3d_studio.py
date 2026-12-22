@@ -243,6 +243,13 @@ def test_harness_3d_api_endpoints_and_persistence(tmp_path: Path) -> None:
             )
             assert r_sub.status_code == 202
             job_id = r_sub.json()["job_id"]
+            assert r_sub.json().get("source_url")
+
+            # Verify GET /api/3d/jobs lists the job with source_url
+            r_jobs = client.get("/api/3d/jobs")
+            assert r_jobs.status_code == 200
+            jobs_list = r_jobs.json()["jobs"]
+            assert any(j["job_id"] == job_id and j.get("source_url") for j in jobs_list)
 
             # Poll until done
             job_data = {}
@@ -347,4 +354,78 @@ def test_isolated_trellis_worker_uses_python_bin_from_trellis_info(
     monkeypatch.setattr(mod, "_read_json_file", lambda _p: info_missing)
     assert worker.is_installed() is False
     assert worker._resolve_worker_python() == sys.executable
+
+
+def test_trellis_dinov3_fast_fail_and_birefnet_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import types
+
+    mod = _load_gpu_bridge()
+    cfg = mod.BridgeConfig(api_key="hf-test-key", trellis_code_dir=str(tmp_path))
+    engine = mod.Trellis2Engine(cfg)
+
+    # 1. BiRefNet override rewrites ckpts/... and replaces gated RMBG-2.0 with ZhengPeng7/BiRefNet
+    fake_pipeline_json = tmp_path / "upstream_pipeline.json"
+    fake_pipeline_json.write_text(
+        json.dumps(
+            {
+                "name": "Trellis2ImageTo3DPipeline",
+                "args": {
+                    "models": {
+                        "sparse_structure_decoder": "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16",
+                        "sparse_structure_flow_model": "ckpts/ss_flow_img_dit_1_3B_64_bf16",
+                    },
+                    "rembg_model": {"name": "BiRefNet", "args": {"model_name": "briaai/RMBG-2.0"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        mod,
+        "_check_hf_file_access",
+        lambda repo, _fn, _tok="": 403 if repo in ("briaai/RMBG-2.0", "facebook/dinov3-vitl16-pretrain-lvd1689m") else 200,
+    )
+    fake_hf_hub = types.ModuleType("huggingface_hub")
+    fake_hf_hub.hf_hub_download = lambda _repo, _fn, token=None: str(fake_pipeline_json)
+    fake_hf_hub.try_to_load_from_cache = lambda _repo, _fn: None
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_hub)
+
+    override_dir = tmp_path / "trellis2_pipeline_override"
+    orig_path_cls = mod.Path
+
+    def _patched_path(p):
+        if str(p) == "/content/trellis2_pipeline_override":
+            return override_dir
+        return orig_path_cls(p)
+
+    monkeypatch.setattr(mod, "Path", _patched_path)
+    out_dir = engine._prepare_pipeline_source("dummy")
+    assert out_dir == str(override_dir)
+    saved = json.loads((override_dir / "pipeline.json").read_text(encoding="utf-8"))
+    assert saved["args"]["rembg_model"]["args"]["model_name"] == "ZhengPeng7/BiRefNet"
+    assert saved["args"]["models"]["sparse_structure_flow_model"] == "microsoft/TRELLIS.2-4B/ckpts/ss_flow_img_dit_1_3B_64_bf16"
+    assert saved["args"]["models"]["sparse_structure_decoder"] == "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16"
+
+    # 2. load() fast-fails immediately with actionable dinov3 URL when HTTP 403
+    fake_trellis2 = types.ModuleType("trellis2")
+    fake_trellis2_pipelines = types.ModuleType("trellis2.pipelines")
+    fake_trellis2_pipelines.Trellis2ImageTo3DPipeline = type("P", (), {"from_pretrained": staticmethod(lambda _s: None)})
+    fake_ovoxel = types.ModuleType("o_voxel")
+    fake_ovoxel_pp = types.ModuleType("o_voxel.postprocess")
+    monkeypatch.setitem(sys.modules, "trellis2", fake_trellis2)
+    monkeypatch.setitem(sys.modules, "trellis2.pipelines", fake_trellis2_pipelines)
+    monkeypatch.setitem(sys.modules, "o_voxel", fake_ovoxel)
+    monkeypatch.setitem(sys.modules, "o_voxel.postprocess", fake_ovoxel_pp)
+    monkeypatch.setattr(mod, "_read_json_file", lambda _p: {"attn_backend": "xformers"})
+
+    stages: list[str] = []
+    with pytest.raises(RuntimeError) as exc_info:
+        engine.load(vram_total_mb=23034, stage_cb=stages.append)
+    assert "dinov3-vitl16-pretrain-lvd1689m" in str(exc_info.value)
+    assert "Agree and access repository" in str(exc_info.value)
+    assert "checking_hf_access" in stages
+
 

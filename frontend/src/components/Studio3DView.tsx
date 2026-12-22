@@ -20,7 +20,7 @@ import type {
   MessageAttachment,
   TrellisPipelineType,
 } from '../types';
-import { delete3DModel, get3DJob, getRawFileUrl, submit3DJob } from '../api';
+import { delete3DModel, get3DJob, getRawFileUrl, list3DJobs, submit3DJob } from '../api';
 import { collectImageFiles } from '../utils';
 import { Model3DViewer, type ViewerMeshStats } from './Model3DViewer';
 
@@ -56,9 +56,14 @@ const STAGE_LABELS: Record<string, string> = {
   queued: 'Queued for Colab GPU...',
   submitting_to_colab: 'Sending image to Colab...',
   preparing: 'Preparing GPU worker...',
+  waiting_for_previous_3d_job: 'Waiting for previous 3D job...',
   stopping_llm: 'Stopping LLM to free VRAM...',
   unloading_image_model: 'Unloading Qwen-Image-2.1...',
-  loading_trellis2_model: 'Loading TRELLIS.2-4B...',
+  starting_trellis_worker: 'Starting TRELLIS.2 worker...',
+  checking_hf_access: 'Checking Hugging Face access...',
+  downloading_trellis2_weights: 'Downloading TRELLIS.2 weights (first run)...',
+  loading_trellis2_model: 'Loading TRELLIS.2-4B onto GPU...',
+  placing_on_cuda: 'Moving TRELLIS.2 onto CUDA...',
   generating_3d_geometry: 'Generating 3D geometry...',
   baking_glb: 'Baking PBR textures & GLB...',
   done: 'Complete',
@@ -114,12 +119,25 @@ export function Studio3DView({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pollAbortRef = useRef(false);
+  const activeJobIdRef = useRef<string | null>(null);
+  const startedAtRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
       pollAbortRef.current = true;
     };
   }, []);
+
+  // Smooth 1-second elapsed timer while a 3D job is running
+  useEffect(() => {
+    if (!busy) return;
+    const id = window.setInterval(() => {
+      if (startedAtRef.current > 0) {
+        setJobElapsed(Math.round((Date.now() - startedAtRef.current) / 100) / 10);
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [busy]);
 
   // Pre-load image passed via Image Studio -> "To 3D"
   useEffect(() => {
@@ -142,6 +160,75 @@ export function Studio3DView({
 
   const workspaceImages = collectImageFiles(fileTree);
   const gpuConnected = Boolean(gpuStatus?.connected && gpuStatus?.ok);
+
+  const pollJob = async (jobId: string, startedAtMs: number) => {
+    activeJobIdRef.current = jobId;
+    startedAtRef.current = startedAtMs;
+    pollAbortRef.current = false;
+    setBusy(true);
+    try {
+      while (!pollAbortRef.current && activeJobIdRef.current === jobId) {
+        await new Promise((r) => setTimeout(r, 1500));
+        if (pollAbortRef.current || activeJobIdRef.current !== jobId) break;
+
+        const job = await get3DJob(jobId);
+        setJobStage(job.stage || job.status);
+        if (job.source_url) {
+          setSourcePreviewUrl((prev) => prev || job.source_url || null);
+        }
+        if (typeof job.elapsed_s === 'number' && job.elapsed_s >= 0) {
+          const syncedStart = Date.now() - job.elapsed_s * 1000;
+          startedAtRef.current = Math.min(startedAtRef.current, syncedStart);
+          setJobElapsed(job.elapsed_s);
+        }
+
+        if (job.status === 'done' && job.model) {
+          setSelectedModel(job.model);
+          setLiveStats(null);
+          onModelCreated(job.model);
+          break;
+        }
+        if (job.status === 'error') {
+          throw new Error(job.error || 'TRELLIS.2-4B generation failed.');
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Image-to-3D generation failed.');
+    } finally {
+      if (activeJobIdRef.current === jobId) {
+        activeJobIdRef.current = null;
+        setBusy(false);
+        setJobStage('');
+      }
+    }
+  };
+
+  // Auto-resume any active 3D job on boot or reconnect (survives page refreshes)
+  useEffect(() => {
+    if (!gpuConnected || busy || activeJobIdRef.current) return;
+    let cancelled = false;
+    void list3DJobs()
+      .then((jobs) => {
+        if (cancelled || activeJobIdRef.current) return;
+        const active = jobs.find((j) => j.status === 'queued' || j.status === 'running');
+        if (!active) return;
+        const elapsedMs = Math.max(0, (active.elapsed_s ?? 0) * 1000);
+        setJobStage(active.stage || active.status);
+        setJobElapsed(active.elapsed_s ?? 0);
+        setError(null);
+        if (active.source_url) {
+          setSourcePreviewUrl((prev) => prev || active.source_url || null);
+        }
+        void pollJob(active.job_id, Date.now() - elapsedMs);
+      })
+      .catch(() => {
+        // Ignore transient offline errors
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gpuConnected]);
 
   const handlePickLocalFile = (file: File) => {
     if (!file.type.startsWith('image/')) return;
@@ -176,6 +263,7 @@ export function Studio3DView({
     setError(null);
     setJobStage('submitting_to_colab');
     setJobElapsed(0);
+    startedAtRef.current = Date.now();
 
     try {
       const submitted = await submit3DJob({
@@ -192,30 +280,9 @@ export function Studio3DView({
         slat_guidance_strength: slatGuidance,
         slat_sampling_steps: slatSteps,
       });
-
-      const jobId = submitted.job_id;
-      const startedAt = Date.now();
-      while (!pollAbortRef.current) {
-        await new Promise((r) => setTimeout(r, 1500));
-        if (pollAbortRef.current) break;
-
-        const job = await get3DJob(jobId);
-        setJobStage(job.stage || job.status);
-        setJobElapsed(job.elapsed_s ?? Math.round((Date.now() - startedAt) / 100) / 10);
-
-        if (job.status === 'done' && job.model) {
-          setSelectedModel(job.model);
-          setLiveStats(null);
-          onModelCreated(job.model);
-          break;
-        }
-        if (job.status === 'error') {
-          throw new Error(job.error || 'TRELLIS.2-4B generation failed.');
-        }
-      }
+      await pollJob(submitted.job_id, startedAtRef.current);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Image-to-3D generation failed.');
-    } finally {
       setBusy(false);
       setJobStage('');
     }
@@ -282,7 +349,7 @@ export function Studio3DView({
                 ? 'TRELLIS.2 ready'
                 : gpuStatus?.trellis_installed
                   ? 'Standby'
-                  : 'Run Cell 6'
+                  : 'Run Cell 4'
               : 'GPU offline'}
           </button>
           <button
@@ -770,7 +837,7 @@ export function Studio3DView({
                   color: 'var(--muted)',
                 }}
               >
-                No 3D assets yet. Run Cell 6 in Colab, upload an image on the left, and click Generate 3D mesh.
+                No 3D assets yet. Run Cell 4 in Colab, upload an image on the left, and click Generate 3D mesh.
               </div>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">

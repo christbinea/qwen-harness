@@ -814,16 +814,60 @@ def create_app(
     async def list_3d_models_endpoint() -> dict[str, Any]:
         return {"models": workspace_manager.list_3d_models()}
 
+    @app.get("/api/3d/jobs")
+    async def list_3d_jobs_endpoint() -> dict[str, Any]:
+        ordered = sorted(
+            models3d_jobs.values(),
+            key=lambda r: (
+                0 if r.get("status") in ("queued", "running") else 1,
+                -float(r.get("created_at") or 0.0),
+            ),
+        )
+        jobs_out: list[dict[str, Any]] = []
+        for rec in ordered[:20]:
+            elapsed = rec["elapsed_s"]
+            if rec["status"] in ("queued", "running"):
+                elapsed = round(time.monotonic() - rec["created_at"], 1)
+            jobs_out.append(
+                {
+                    "job_id": rec["job_id"],
+                    "status": rec["status"],
+                    "stage": rec["stage"],
+                    "elapsed_s": elapsed,
+                    "source_url": rec.get("source_url"),
+                    "model": rec["model"],
+                    "error": rec["error"],
+                }
+            )
+        return {"jobs": jobs_out}
+
     @app.post("/api/3d/jobs", status_code=202)
     async def submit_3d_job_endpoint(request: Request) -> JSONResponse:
         params, source_bytes = await _parse_3d_request(request)
         job_id = uuid.uuid4().hex[:16]
         t_start = time.monotonic()
+
+        pending_path: Path | None = None
+        source_url: str | None = None
+        if params.get("source_path"):
+            source_url = f"/api/files/raw?path={params['source_path']}"
+        elif source_bytes:
+            try:
+                pending_dir = workspace_manager.root / ".harness" / "models3d"
+                pending_dir.mkdir(parents=True, exist_ok=True)
+                pending_path = pending_dir / f"_pending_{job_id}.png"
+                pending_path.write_bytes(source_bytes)
+                rel_pending = f".harness/models3d/_pending_{job_id}.png"
+                source_url = f"/api/files/raw?path={rel_pending}"
+            except Exception:
+                pending_path = None
+
         rec: dict[str, Any] = {
             "job_id": job_id,
             "status": "queued",
             "stage": "queued",
             "elapsed_s": 0.0,
+            "source_url": source_url,
             "model": None,
             "error": None,
             "created_at": t_start,
@@ -871,17 +915,30 @@ def create_app(
                 rec["status"] = "done"
                 rec["stage"] = "done"
                 rec["model"] = saved
+                if saved.get("source_url"):
+                    rec["source_url"] = saved["source_url"]
                 rec["elapsed_s"] = round(time.monotonic() - t_start, 1)
             except Exception as exc:
                 rec["status"] = "error"
                 rec["stage"] = "error"
                 rec["error"] = str(exc)
                 rec["elapsed_s"] = round(time.monotonic() - t_start, 1)
+            finally:
+                if pending_path is not None:
+                    try:
+                        pending_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
         asyncio.create_task(_run())
         return JSONResponse(
             status_code=202,
-            content={"job_id": job_id, "status": rec["status"], "stage": rec["stage"]},
+            content={
+                "job_id": job_id,
+                "status": rec["status"],
+                "stage": rec["stage"],
+                "source_url": source_url,
+            },
         )
 
     @app.get("/api/3d/jobs/{job_id}")
@@ -897,6 +954,7 @@ def create_app(
             "status": rec["status"],
             "stage": rec["stage"],
             "elapsed_s": elapsed,
+            "source_url": rec.get("source_url"),
             "model": rec["model"],
             "error": rec["error"],
         }

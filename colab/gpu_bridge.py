@@ -384,7 +384,7 @@ class BridgeConfig:
     trellis_repo_id: str = TRELLIS_REPO_ID
     trellis_code_dir: str = TRELLIS_LOCAL_REPO_DIR
     trellis_worker_log_path: str = ""
-    trellis_worker_load_timeout_s: float = 600.0
+    trellis_worker_load_timeout_s: float = 900.0
     trellis_worker_infer_timeout_s: float = 900.0
     both_mode_min_vram_mb: int = DEFAULT_BOTH_MODE_MIN_VRAM_MB
     vram_total_mb_hint: int = 0
@@ -1584,6 +1584,29 @@ def _call_filtered_kwargs(fn: Any, **kwargs: Any) -> Any:
         return fn(**kwargs)
 
 
+def _check_hf_file_access(repo_id: str, filename: str, token: str = "") -> int | None:
+    """Quick HTTP check for Hugging Face file access (returns status code or None on network error)."""
+    import urllib.error
+    import urllib.request
+
+    url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+    headers = {"User-Agent": "qwen-harness-trellis"}
+    if token.strip():
+        headers["Authorization"] = f"Bearer {token.strip()}"
+    for method in ("HEAD", "GET"):
+        req = urllib.request.Request(url, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return int(getattr(resp, "status", 200))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 405 and method == "HEAD":
+                continue
+            return int(exc.code)
+        except Exception:
+            return None
+    return None
+
+
 class Trellis2Engine:
     """Wraps microsoft/TRELLIS.2-4B Image-to-3D pipeline with PBR GLB export."""
 
@@ -1601,14 +1624,57 @@ class Trellis2Engine:
     def model_label(self) -> str:
         return self.config.trellis_repo_id or TRELLIS_REPO_ID
 
-    def _apply_hf_token(self) -> None:
-        token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+    def _apply_hf_token(self) -> str:
+        token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
         if not token:
             info = _read_json_file("/content/trellis_info.json")
             token = str(info.get("hf_token") or "").strip()
         if token:
             os.environ["HF_TOKEN"] = token
             os.environ["HUGGING_FACE_HUB_TOKEN"] = token
+        return token
+
+    def _prepare_pipeline_source(self, token: str) -> str:
+        """Return repo ID, or a local pipeline.json override swapping gated RMBG-2.0 for open BiRefNet."""
+        rmbg_status = _check_hf_file_access("briaai/RMBG-2.0", "config.json", token)
+        if rmbg_status not in (401, 403):
+            return self.config.trellis_repo_id
+
+        try:
+            from huggingface_hub import hf_hub_download  # type: ignore
+
+            src_cfg_path = hf_hub_download(
+                self.config.trellis_repo_id,
+                "pipeline.json",
+                token=token or None,
+            )
+            raw = json.loads(Path(src_cfg_path).read_text(encoding="utf-8"))
+            args = raw.get("args", {})
+            models_map = args.get("models", {})
+            rewritten_models: dict[str, str] = {}
+            for k, v in models_map.items():
+                if isinstance(v, str) and v.startswith("ckpts/"):
+                    rewritten_models[k] = f"{self.config.trellis_repo_id}/{v}"
+                else:
+                    rewritten_models[k] = v
+            args["models"] = rewritten_models
+            args["rembg_model"] = {
+                "name": "BiRefNet",
+                "args": {"model_name": "ZhengPeng7/BiRefNet"},
+            }
+            raw["args"] = args
+            override_dir = Path("/content/trellis2_pipeline_override")
+            override_dir.mkdir(parents=True, exist_ok=True)
+            (override_dir / "pipeline.json").write_text(json.dumps(raw, indent=2), encoding="utf-8")
+            logger.info(
+                "briaai/RMBG-2.0 returned HTTP %s; using open-source ZhengPeng7/BiRefNet override at %s.",
+                rmbg_status,
+                override_dir,
+            )
+            return str(override_dir)
+        except Exception as exc:
+            logger.warning("Could not create BiRefNet pipeline override (%s); using upstream repo ID.", exc)
+            return self.config.trellis_repo_id
 
     def load(
         self,
@@ -1624,7 +1690,7 @@ class Trellis2Engine:
 
         os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-        self._apply_hf_token()
+        token = self._apply_hf_token()
 
         info = _read_json_file("/content/trellis_info.json")
         backend = select_trellis_attn_backend(
@@ -1638,7 +1704,7 @@ class Trellis2Engine:
             sys.path.insert(0, str(code_dir))
 
         if stage_cb:
-            stage_cb("loading_trellis2_model")
+            stage_cb("checking_hf_access")
 
         try:
             from trellis2.pipelines import Trellis2ImageTo3DPipeline  # type: ignore
@@ -1647,32 +1713,64 @@ class Trellis2Engine:
         except ImportError as exc:
             raise RuntimeError(
                 f"microsoft/TRELLIS.2 failed to import ({type(exc).__name__}: {exc}). "
-                "Run the latest Cell 6 in Qwen_Harness_Colab_GPU.ipynb (and restart Cell 4 if you updated the notebook) "
+                "Run the latest Cell 4 in Qwen_Harness_Colab_GPU.ipynb (and restart Cell 5 if you updated the notebook) "
                 "so trellis2, o_voxel, cumesh, flex_gemm, nvdiffrast, utils3d, and flash_attn/xformers are all installed."
             ) from exc
 
+        # Fast-fail before downloading ~16 GB of weights if gated DINOv3 is not yet accepted on HF.
+        dinov3_repo = "facebook/dinov3-vitl16-pretrain-lvd1689m"
+        dinov3_cached = False
+        try:
+            from huggingface_hub import try_to_load_from_cache  # type: ignore
+
+            cached_path = try_to_load_from_cache(dinov3_repo, "config.json")
+            dinov3_cached = isinstance(cached_path, str) and Path(cached_path).is_file()
+        except Exception:
+            dinov3_cached = False
+
+        if not dinov3_cached:
+            dinov3_status = _check_hf_file_access(dinov3_repo, "config.json", token)
+            if dinov3_status in (401, 403):
+                raise RuntimeError(
+                    f"Access denied (HTTP {dinov3_status}) for gated model {dinov3_repo} required by TRELLIS.2-4B. "
+                    f"1) Open https://huggingface.co/{dinov3_repo} and click 'Agree and access repository'. "
+                    "2) Add your HF_TOKEN to Google Colab Secrets (key icon -> Name: HF_TOKEN -> enable Notebook access) "
+                    "and re-run Cell 4."
+                )
+
+        if stage_cb:
+            stage_cb("downloading_trellis2_weights")
+        pipeline_source = self._prepare_pipeline_source(token)
+
+        if stage_cb:
+            stage_cb("loading_trellis2_model")
+
         logger.info(
-            "Loading %s (vram=%d MiB, low_vram=%s)...",
+            "Loading %s from %s (vram=%d MiB, low_vram=%s)...",
             self.config.trellis_repo_id,
+            pipeline_source,
             self._vram_total_mb,
             self._low_vram,
         )
         try:
-            pipe = Trellis2ImageTo3DPipeline.from_pretrained(self.config.trellis_repo_id)
+            pipe = Trellis2ImageTo3DPipeline.from_pretrained(pipeline_source)
         except Exception as exc:
             msg = str(exc)
             low = msg.lower()
             if any(tok in low for tok in ("gated", "401", "403", "unauthorized", "dinov3", "rmbg")):
                 raise RuntimeError(
                     "Access denied downloading a gated dependency for microsoft/TRELLIS.2-4B "
-                    "(facebook/dinov3-vitl16-pretrain-lvd1689m or briaai/RMBG-2.0). "
-                    "Accept the model terms on Hugging Face and paste your HF_TOKEN in Colab Cell 6."
+                    "(facebook/dinov3-vitl16-pretrain-lvd1689m). "
+                    "Accept the model terms at https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m "
+                    "and save your HF_TOKEN in Colab Secrets (Name: HF_TOKEN) before running Cell 4."
                 ) from exc
             raise
 
         if self._low_vram and hasattr(pipe, "low_vram"):
             pipe.low_vram = True
 
+        if stage_cb:
+            stage_cb("placing_on_cuda")
         pipe.cuda()
         self._pipe = pipe
         logger.info("TRELLIS.2-4B pipeline ready.")
@@ -1772,7 +1870,7 @@ class Trellis2Engine:
                     except Exception as rembg_exc:
                         raise RuntimeError(
                             "Background removal failed (briaai/RMBG-2.0 is gated). "
-                            "Accept its terms on Hugging Face and set HF_TOKEN in Colab Cell 6, "
+                            "Accept its terms on Hugging Face and set HF_TOKEN in Colab Cell 4, "
                             "or disable 'Auto remove background' with a transparent PNG."
                         ) from rembg_exc
                 else:
@@ -1944,7 +2042,7 @@ class IsolatedTrellisWorker:
 
         self.unload()
 
-        # Re-read trellis_info.json dynamically in case Cell 6 ran after bridge startup.
+        # Re-read trellis_info.json dynamically in case Cell 4 ran after bridge startup.
         info = _read_json_file("/content/trellis_info.json")
         repo_id = str(info.get("model_id") or self.config.trellis_repo_id or TRELLIS_REPO_ID)
         code_dir = str(info.get("repo_dir") or self.config.trellis_code_dir or TRELLIS_LOCAL_REPO_DIR)
@@ -2079,15 +2177,46 @@ class IsolatedTrellisWorker:
                 check=False,
             )
 
-    def generate(self, **kwargs: Any) -> dict[str, Any]:
+    def generate(
+        self,
+        stage_cb: Callable[[str], None] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         if not self.is_loaded or self._port is None:
             raise RuntimeError("Isolated TRELLIS.2 worker is not running.")
 
-        url = f"http://127.0.0.1:{self._port}/generate"
+        port = self._port
+        secret = self._secret
+        url = f"http://127.0.0.1:{port}/generate"
         headers = {
             "Content-Type": "application/json",
-            "X-Worker-Secret": self._secret,
+            "X-Worker-Secret": secret,
         }
+        stop_poll = threading.Event()
+
+        def _poll_stage() -> None:
+            poll_headers = {"X-Worker-Secret": secret}
+            while not stop_poll.wait(1.5):
+                try:
+                    hr = httpx.get(
+                        f"http://127.0.0.1:{port}/health",
+                        headers=poll_headers,
+                        timeout=2.0,
+                    )
+                    if hr.status_code == 200:
+                        st = str(hr.json().get("stage") or "").strip()
+                        if st and st != "ready":
+                            self._last_stage = st
+                            if stage_cb:
+                                stage_cb(st)
+                except Exception:
+                    pass
+
+        poller: threading.Thread | None = None
+        if stage_cb is not None:
+            poller = threading.Thread(target=_poll_stage, daemon=True)
+            poller.start()
+
         try:
             resp = httpx.post(
                 url,
@@ -2114,6 +2243,10 @@ class IsolatedTrellisWorker:
                 f"Isolated TRELLIS.2 worker crashed during inference (exit_code={rc}{hint}): {exc}. "
                 f"Bridge remained online. Log tail:\n{tail}"
             ) from exc
+        finally:
+            stop_poll.set()
+            if poller is not None:
+                poller.join(timeout=1.0)
 
         if resp.status_code >= 400:
             detail = resp.text[:1000]
@@ -2587,12 +2720,17 @@ class GPUCoordinator:
         stage_cb: Callable[[str], None] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        if self._trellis_lock.locked() and stage_cb:
+            stage_cb("waiting_for_previous_3d_job")
         with self._trellis_lock:
             if not self.trellis_engine.is_loaded:
                 self._set_mode_sync("3d", stage_cb=stage_cb)
             if stage_cb:
                 stage_cb("generating_3d_geometry")
-            return self.trellis_engine.generate(**kwargs)
+            try:
+                return self.trellis_engine.generate(stage_cb=stage_cb, **kwargs)
+            except TypeError:
+                return self.trellis_engine.generate(**kwargs)
 
     async def run_3d_job(
         self,

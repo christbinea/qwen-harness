@@ -208,7 +208,7 @@ export async function testBackendConnection(
               normalizedUrl: cleanUrl,
               normalizedToken: cleanToken,
               error:
-                'That URL looks like a raw GPU Bridge (port 18000), not the Full Harness backend (port 18100). Copy the Harness Backend URL or 1-Tap Magic Link from Colab Cell 5.',
+                'That URL looks like a raw GPU Bridge (port 18000), not the Full Harness backend (port 18100). Copy the Harness Backend URL or 1-Tap Magic Link from Colab Cell 6.',
             };
           }
         } catch {
@@ -246,8 +246,8 @@ export async function testBackendConnection(
     normalizedToken: cleanToken,
     error:
       `Failed to fetch — could not reach ${cleanUrl}. ` +
-      'Make sure Colab Cell 5 is still running (re-run Cell 5 for a fresh link), ' +
-      'or switch TUNNEL_PROVIDER in Cell 5 (localhost.run / pinggy / ngrok / cloudflared).' +
+      'Make sure Colab Cell 6 is still running (re-run Cell 6 for a fresh link), ' +
+      'or switch TUNNEL_PROVIDER in Cell 6 (localhost.run / pinggy / ngrok / cloudflared).' +
       (rawMsg && rawMsg.toLowerCase() !== 'failed to fetch' ? ` (${rawMsg})` : ''),
   };
 }
@@ -1414,12 +1414,36 @@ export async function submit3DJob(opts: Model3DGenerateOptions): Promise<{ job_i
   });
 }
 
+export async function list3DJobs(): Promise<Model3DJobRecord[]> {
+  const data = await requestJson<{
+    jobs?: Array<{
+      job_id: string;
+      status: string;
+      stage: string;
+      elapsed_s?: number;
+      source_url?: string | null;
+      model?: Record<string, unknown> | null;
+      error?: string | null;
+    }>;
+  }>('/api/3d/jobs');
+  return (data.jobs ?? []).map((item) => ({
+    job_id: item.job_id,
+    status: item.status,
+    stage: item.stage,
+    elapsed_s: item.elapsed_s,
+    source_url: item.source_url ? resolveMediaUrl(item.source_url) : null,
+    model: item.model ? normalize3DModel(item.model) : null,
+    error: item.error ?? null,
+  }));
+}
+
 export async function get3DJob(jobId: string): Promise<Model3DJobRecord> {
   const data = await requestJson<{
     job_id: string;
     status: string;
     stage: string;
     elapsed_s?: number;
+    source_url?: string | null;
     model?: Record<string, unknown> | null;
     error?: string | null;
   }>(`/api/3d/jobs/${encodeURIComponent(jobId)}`);
@@ -1428,6 +1452,7 @@ export async function get3DJob(jobId: string): Promise<Model3DJobRecord> {
     status: data.status,
     stage: data.stage,
     elapsed_s: data.elapsed_s,
+    source_url: data.source_url ? resolveMediaUrl(data.source_url) : null,
     model: data.model ? normalize3DModel(data.model) : null,
     error: data.error ?? null,
   };

@@ -1524,7 +1524,7 @@ export function App() {
             />
           )}
 
-          {mode === 'studio' && (
+          <div className={mode === 'studio' ? 'flex flex-1 min-w-0 h-full overflow-hidden' : 'hidden'}>
             <ImageStudioView
               gallery={gallery}
               fileTree={fileTree}
@@ -1543,9 +1543,9 @@ export function App() {
               }}
               onOpenCompute={() => setMode('compute')}
             />
-          )}
+          </div>
 
-          {mode === 'studio3d' && (
+          <div className={mode === 'studio3d' ? 'flex flex-1 min-w-0 h-full overflow-hidden' : 'hidden'}>
             <Studio3DView
               models={models3d}
               gallery={gallery}
@@ -1556,6 +1556,9 @@ export function App() {
               onModelCreated={(m) => {
                 setModels3d((prev) => [m, ...prev.filter((x) => x.id !== m.id)]);
                 void refreshFiles();
+                if (mode !== 'studio3d') {
+                  addToast('3D mesh ready in 3D Studio');
+                }
               }}
               onModelDeleted={(modelId) => {
                 setModels3d((prev) => prev.filter((x) => x.id !== modelId));
@@ -1565,7 +1568,7 @@ export function App() {
               onAttachToHarness={handleAttachFromStudio}
               onOpenCompute={() => setMode('compute')}
             />
-          )}
+          </div>
 
           {mode === 'memory' && (
             <MemoryVaultView
