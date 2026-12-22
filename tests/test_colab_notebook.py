@@ -878,6 +878,14 @@ def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
         "nvdiffrast",
         "ALL_TRELLIS2_IMPORTS_OK",
         "attn_backend",
+        "pozzettiandrea.github.io/cuda-wheels",
+        "cumesh-latest",
+        "flex_gemm-latest",
+        "o_voxel-latest",
+        "flash_attn-latest",
+        "autotune_cache.json",
+        '"-v"',
+        "MAX_JOBS",
     ):
         assert marker in cell7, f"Cell 7 missing expected marker: {marker}"
 
@@ -891,6 +899,52 @@ def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
         "microsoft/TRELLIS.2-4B",
     ):
         assert marker in bridge_text, f"gpu_bridge.py missing 3D marker: {marker}"
+
+
+def test_cell7_wheel_matcher_respects_torch_boundary() -> None:
+    """Verify Cell 7's _pick_matching_wheel_urls handles %2B, boundaries, and CUDA major fallback."""
+    import re as _re
+    import urllib.parse as _urlparse
+
+    nb = _load_notebook()
+    code_cells = [
+        "".join(c["source"]) if isinstance(c["source"], list) else str(c["source"])
+        for c in nb["cells"]
+        if c.get("cell_type") == "code"
+    ]
+    cell7_src = code_cells[6]
+    tree = ast.parse(_clean_cell_source_for_ast(cell7_src), filename="cell_7_trellis")
+    fn_node = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_pick_matching_wheel_urls"
+    )
+    fn_src = ast.get_source_segment(cell7_src, fn_node)
+    assert fn_src is not None
+    ns: dict[str, object] = {"re": _re, "urllib": type("_U", (), {"parse": _urlparse})()}
+    exec(fn_src, ns)  # noqa: S102
+    pick = ns["_pick_matching_wheel_urls"]
+
+    base = "https://github.com/PozzettiAndrea/cuda-wheels/releases/download/o_voxel-latest/"
+    urls = [
+        base + "o_voxel-0.0.1%2Bcu126torch2.10-cp312-cp312-manylinux_2_34_x86_64.manylinux_2_35_x86_64.whl",
+        base + "o_voxel-0.0.1%2Bcu126torch2.1-cp312-cp312-manylinux_2_35_x86_64.whl",
+        base + "o_voxel-0.0.1%2Bcu124torch2.10-cp312-cp312-manylinux_2_35_x86_64.whl",
+        base + "o_voxel-0.0.1%2Bcu128torch2.10-cp312-cp312-manylinux_2_35_x86_64.whl",
+        base + "o_voxel-0.0.1%2Bcu130torch2.10-cp312-cp312-manylinux_2_35_x86_64.whl",
+        base + "o_voxel-0.0.1%2Bcu126torch2.10-cp312-cp312-win_amd64.whl",
+        base + "o_voxel-0.0.1%2Bcu126torch2.10-cp311-cp311-manylinux_2_35_x86_64.whl",
+    ]
+
+    # Exact torch2.1 must NOT match torch2.10
+    matched_21 = pick(urls, "cp312", "cu126", "2.1")
+    assert matched_21 == [urls[1]]
+
+    # Exact cu126torch2.10 ranked first; cu124 (<=126) before cu128 (>126); cu130/win/cp311 excluded
+    matched_210 = pick(urls, "cp312", "cu126", "2.10")
+    assert matched_210 == [urls[0], urls[2], urls[3]]
+    assert urls[4] not in matched_210
+    assert urls[5] not in matched_210
+    assert urls[6] not in matched_210
+
 
 
 

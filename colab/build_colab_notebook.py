@@ -1200,16 +1200,23 @@ HF_TOKEN = ""  # @param {type:"string"}
 import importlib.util
 import json
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 TRELLIS_REPO_URL = "https://github.com/microsoft/TRELLIS.2.git"
 TRELLIS_REPO_DIR = Path("/content/TRELLIS.2")
 TRELLIS_MODEL_ID = "microsoft/TRELLIS.2-4B"
 EXT_DIR = Path("/tmp/extensions")
+CUDA_WHEELS_INDEX_BASE = "https://pozzettiandrea.github.io/cuda-wheels"
+CUDA_WHEELS_RELEASES_BASE = "https://github.com/PozzettiAndrea/cuda-wheels/releases/expanded_assets"
+FLEX_GEMM_CACHE_URL = "https://raw.githubusercontent.com/JeffreyXiang/FlexGEMM/main/autotune_cache.json"
 
 token = HF_TOKEN.strip() or os.environ.get("HF_TOKEN", "").strip()
 if not token:
@@ -1234,6 +1241,26 @@ else:
 def _has_mod(mod_name: str) -> bool:
     return importlib.util.find_spec(mod_name) is not None
 
+def _verify_import(import_stmt: str) -> tuple[bool, str]:
+    res = subprocess.run(
+        [sys.executable, "-c", import_stmt],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    out = (res.stdout + "\n" + res.stderr).strip()
+    return res.returncode == 0, out
+
+def _detect_total_ram_gb() -> float:
+    try:
+        meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
+        m = re.search(r"MemTotal:\s+(\d+)\s+kB", meminfo)
+        if m:
+            return int(m.group(1)) / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    return 12.0
+
 def _ensure_eigen_headers(target_eigen_dir: Path) -> None:
     """Populate missing eigen submodule headers from Ubuntu libeigen3-dev."""
     if (target_eigen_dir / "Eigen").exists():
@@ -1250,10 +1277,147 @@ def _ensure_eigen_headers(target_eigen_dir: Path) -> None:
         shutil.copytree(sys_eigen, dst)
         print(f"Copied system Eigen headers into {dst}")
 
+def _list_cuda_wheel_urls(index_slug: str, release_tag: str) -> list[str]:
+    """Fetch prebuilt wheel URLs from GitHub Pages index (no API rate limit), falling back to release HTML."""
+    headers = {"User-Agent": "qwen-harness-colab"}
+    index_url = f"{CUDA_WHEELS_INDEX_BASE}/{index_slug}/"
+    try:
+        req = urllib.request.Request(index_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as r:
+            html = r.read().decode("utf-8", errors="replace")
+        urls = re.findall(r'href="([^"]+\.whl)"', html)
+        if urls:
+            return [urllib.parse.urljoin(index_url, u) for u in urls]
+    except Exception as exc:
+        print(f"[WARN] Could not read wheel index {index_url}: {exc}")
+
+    assets_url = f"{CUDA_WHEELS_RELEASES_BASE}/{release_tag}"
+    try:
+        req = urllib.request.Request(assets_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as r:
+            html = r.read().decode("utf-8", errors="replace")
+        paths = re.findall(r'/PozzettiAndrea/cuda-wheels/releases/download/[^\s"<>]+\.whl', html)
+        if paths:
+            return [f"https://github.com{p}" for p in paths]
+    except Exception as exc:
+        print(f"[WARN] Could not read release assets {assets_url}: {exc}")
+
+    return []
+
+def _pick_matching_wheel_urls(urls: list[str], py_tag: str, cu_tag: str, torch_mm: str) -> list[str]:
+    """Select Linux x86_64 wheels matching Python/Torch/CUDA with exact version boundaries."""
+    py_marker = f"-{py_tag.lower()}-{py_tag.lower()}-"
+    torch_compact = torch_mm.replace(".", "")
+    cu_m = re.fullmatch(r"cu(\d+)", cu_tag.lower())
+    cur_cu_num = int(cu_m.group(1)) if cu_m else None
+    cur_cu_major = (cur_cu_num // 10) if cur_cu_num is not None else None
+
+    exact_tokens = (
+        f"+{cu_tag.lower()}torch{torch_mm.lower()}-",
+        f"+{cu_tag.lower()}torch{torch_compact.lower()}-",
+    )
+    fallback_pat = re.compile(
+        r"\+cu(\d+)torch(?:" + re.escape(torch_mm.lower()) + r"|" + re.escape(torch_compact.lower()) + r")-"
+    )
+
+    tier1: list[str] = []
+    tier2: list[tuple[tuple[int, int], str]] = []
+    seen: set[str] = set()
+
+    for url in urls:
+        decoded_name = urllib.parse.unquote(url.rsplit("/", 1)[-1]).lower()
+        if (
+            "linux" not in decoded_name
+            or "x86_64" not in decoded_name
+            or "win_amd64" in decoded_name
+            or py_marker not in decoded_name
+        ):
+            continue
+        if any(tok in decoded_name for tok in exact_tokens):
+            if url not in seen:
+                seen.add(url)
+                tier1.append(url)
+            continue
+        if cur_cu_num is not None and cur_cu_major is not None:
+            m = fallback_pat.search(decoded_name)
+            if m:
+                cand_cu = int(m.group(1))
+                if cand_cu // 10 == cur_cu_major and url not in seen:
+                    seen.add(url)
+                    # Prefer closest CUDA minor <= current runtime, then closest > current.
+                    sort_key = (0, cur_cu_num - cand_cu) if cand_cu <= cur_cu_num else (1, cand_cu - cur_cu_num)
+                    tier2.append((sort_key, url))
+
+    tier2.sort(key=lambda item: item[0])
+    return tier1 + [u for _, u in tier2]
+
+def _try_install_prebuilt_wheel(
+    name: str,
+    pkg_name: str,
+    index_slug: str,
+    release_tag: str,
+    import_check: str,
+) -> bool:
+    """Install a matching prebuilt CUDA wheel from PozzettiAndrea/cuda-wheels and verify in a fresh subprocess."""
+    if not cu_tag or not torch_mm:
+        return False
+    all_urls = _list_cuda_wheel_urls(index_slug, release_tag)
+    candidates = _pick_matching_wheel_urls(all_urls, py_tag, cu_tag, torch_mm)
+    if not candidates:
+        print(f"[INFO] No prebuilt wheel found for {name} ({py_tag}/{cu_tag}/torch{torch_mm}).")
+        return False
+
+    for wheel_url in candidates[:2]:
+        wheel_name = urllib.parse.unquote(wheel_url.rsplit("/", 1)[-1])
+        print(f"--- Installing prebuilt wheel for {name}: {wheel_name} ---")
+        res = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", wheel_url],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            tail = (res.stdout + "\n" + res.stderr).strip()[-1800:]
+            print(f"[WARN] Prebuilt wheel pip install failed for {name} (rc={res.returncode}):\n{tail}")
+            continue
+        ok, err_out = _verify_import(import_check)
+        if ok:
+            print(f"[OK] Installed & verified prebuilt {name} ({wheel_name}).")
+            return True
+        print(f"[WARN] Prebuilt {name} wheel installed but failed import check:\n{err_out[-1200:]}")
+        subprocess.run(
+            [sys.executable, "-m", "pip", "uninstall", "-y", pkg_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return False
+
+def _ensure_flex_gemm_autotune_cache() -> None:
+    cache_path = Path.home() / ".flex_gemm" / "autotune_cache.json"
+    if cache_path.exists() and cache_path.stat().st_size > 0:
+        return
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        req = urllib.request.Request(FLEX_GEMM_CACHE_URL, headers={"User-Agent": "qwen-harness-colab"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            cache_path.write_bytes(r.read())
+        print(f"[OK] Cached FlexGEMM autotune config at {cache_path}")
+    except Exception as exc:
+        print(f"[WARN] Could not download FlexGEMM autotune_cache.json ({exc}); first run may autotune.")
+
 failed_steps = []
 verify_error = ""
-attn_backend = "flash_attn"
+attn_backend = "xformers"
 installed_ok = False
+py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+torch_ver = ""
+torch_mm = ""
+cu_tag = ""
+gpu_cc_major = 8
+gpu_cc_minor = 9
+total_ram_gb = _detect_total_ram_gb()
+safe_max_jobs = "2" if total_ram_gb >= 24.0 else "1"
 
 if INSTALL_TRELLIS2:
     t0 = time.time()
@@ -1261,22 +1425,35 @@ if INSTALL_TRELLIS2:
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     os.environ["CUDA_HOME"] = "/usr/local/cuda"
     os.environ["PYTHONNOUSERSITE"] = "1"
-    os.environ["MAX_JOBS"] = "4"
+    os.environ["MAX_JOBS"] = safe_max_jobs
 
-    torch_ver = ""
     try:
         import torch
 
         torch_ver = torch.__version__.split("+", 1)[0]
+        parts = torch_ver.split(".")
+        torch_mm = ".".join(parts[:2]) if len(parts) >= 2 else torch_ver
+        cu_raw = (getattr(torch.version, "cuda", None) or "").strip()
+        if cu_raw:
+            cu_tag = "cu" + cu_raw.replace(".", "")
         if torch.cuda.is_available():
-            major, minor = torch.cuda.get_device_capability(0)
-            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
-            print(f"Detected torch=={torch.__version__} | CUDA arch {major}.{minor} on {torch.cuda.get_device_name(0)}")
+            gpu_cc_major, gpu_cc_minor = torch.cuda.get_device_capability(0)
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{gpu_cc_major}.{gpu_cc_minor}"
+            gpu_label = torch.cuda.get_device_name(0)
+        else:
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{gpu_cc_major}.{gpu_cc_minor}"
+            gpu_label = "no-cuda"
+        print(
+            f"Runtime matrix: python={py_tag} | torch={torch.__version__} (mm={torch_mm}) | "
+            f"cuda={cu_tag or 'none'} | arch={gpu_cc_major}.{gpu_cc_minor} ({gpu_label}) | "
+            f"machine={platform.machine()} | glibc={platform.libc_ver()} | "
+            f"RAM={total_ram_gb:.1f} GiB | MAX_JOBS={safe_max_jobs}"
+        )
     except Exception as exc:
-        print(f"Warning: could not detect CUDA arch ({exc}); defaulting TORCH_CUDA_ARCH_LIST=8.9")
-        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9"
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{gpu_cc_major}.{gpu_cc_minor}"
+        print(f"Warning: could not detect full runtime matrix ({exc}); defaulting TORCH_CUDA_ARCH_LIST=8.9")
 
-    print("\n=== [1/5] Installing system build tools (incl. libeigen3-dev) ===")
+    print("\n=== [1/5] Installing system dependencies (incl. libeigen3-dev) ===")
     subprocess.run(
         "apt-get update -qq && apt-get install -y -qq ninja-build libopenexr-dev libgl1-mesa-dev libjpeg-dev libeigen3-dev >/dev/null",
         shell=True,
@@ -1335,116 +1512,185 @@ if INSTALL_TRELLIS2:
         if res_u3d.returncode != 0:
             failed_steps.append(f"utils3d (rc={res_u3d.returncode})")
 
-    print("\n=== [4/5] Selecting fast attention backend (flash_attn binary or xformers) ===")
-    if _has_mod("flash_attn"):
-        attn_backend = "flash_attn"
-        print("Using existing flash_attn installation.")
-    else:
-        res_fa = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "flash-attn"],
-            check=False,
-        )
-        if res_fa.returncode == 0 and _has_mod("flash_attn"):
+    print("\n=== [4/5] Selecting fast attention backend (SM-aware flash_attn wheel or xformers) ===")
+    if gpu_cc_major >= 8:
+        if _verify_import("import flash_attn")[0]:
             attn_backend = "flash_attn"
-            print("Installed prebuilt flash_attn wheel.")
+            print("Using existing flash_attn installation.")
+        elif _try_install_prebuilt_wheel(
+            "flash_attn",
+            "flash-attn",
+            "flash-attn",
+            "flash_attn-latest",
+            "import flash_attn",
+        ):
+            attn_backend = "flash_attn"
         else:
-            print("No prebuilt flash-attn wheel matched this Colab runtime; installing xformers fallback...")
-            if not _has_mod("xformers"):
+            res_fa = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "flash-attn"],
+                check=False,
+            )
+            if res_fa.returncode == 0 and _verify_import("import flash_attn")[0]:
+                attn_backend = "flash_attn"
+                print("Installed prebuilt flash_attn wheel from PyPI.")
+            else:
+                attn_backend = "xformers"
+                print("No compatible prebuilt flash_attn wheel; falling back to xformers...")
+    else:
+        attn_backend = "xformers"
+        print(
+            f"GPU compute capability {gpu_cc_major}.{gpu_cc_minor} < 8.0 (FlashAttention-2 requires SM >= 8.0); "
+            "using xformers attention backend."
+        )
+
+    if attn_backend == "xformers":
+        if not _verify_import("import xformers")[0]:
+            res_xf = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "xformers"],
+                check=False,
+            )
+            if res_xf.returncode != 0 and torch_ver:
                 res_xf = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "xformers"],
+                    [sys.executable, "-m", "pip", "install", "-q", "xformers", f"torch=={torch_ver}"],
                     check=False,
                 )
-                if res_xf.returncode != 0 and torch_ver:
-                    res_xf = subprocess.run(
-                        [sys.executable, "-m", "pip", "install", "-q", "xformers", f"torch=={torch_ver}"],
-                        check=False,
-                    )
-                if res_xf.returncode != 0:
-                    failed_steps.append(f"xformers (rc={res_xf.returncode})")
-            if _has_mod("xformers"):
-                attn_backend = "xformers"
-                print("Using xformers attention backend (ATTN_BACKEND=xformers).")
-            else:
-                failed_steps.append("attention_backend (neither flash_attn nor xformers importable)")
+            if res_xf.returncode != 0:
+                failed_steps.append(f"xformers (rc={res_xf.returncode})")
+        if _verify_import("import xformers")[0]:
+            print("Using xformers attention backend (ATTN_BACKEND=xformers).")
+        else:
+            failed_steps.append("attention_backend (neither flash_attn nor xformers importable)")
 
-    print("\n=== [5/5] Building TRELLIS.2 CUDA extensions into /tmp/extensions ===")
-    print("Note: first-time CUDA compilation on Colab typically takes 5-10 minutes.")
+    print("\n=== [5/5] Installing TRELLIS.2 CUDA extensions (prebuilt wheels first, low-RAM fallback) ===")
     EXT_DIR.mkdir(parents=True, exist_ok=True)
+    ovoxel_src = TRELLIS_REPO_DIR / "o-voxel"
+    ovoxel_dst = EXT_DIR / "o-voxel"
 
-    def _build_ext(name: str, mod_check: str, clone_cmd: list[str] | None, target_dir: Path, *, required: bool = True, eigen_subpath: Path | None = None) -> None:
-        if _has_mod(mod_check):
+    def _install_ext(
+        name: str,
+        pkg_name: str,
+        index_slug: str,
+        release_tag: str,
+        import_check: str,
+        clone_cmd: list[str] | None,
+        target_dir: Path,
+        *,
+        required: bool = True,
+        eigen_subpath: Path | None = None,
+        prepare_fn=None,
+    ) -> bool:
+        ok, _ = _verify_import(import_check)
+        if ok:
             print(f"[OK] {name} already importable.")
-            return
-        print(f"\n--- Building {name} ---")
-        if target_dir.exists() and clone_cmd is not None:
-            shutil.rmtree(target_dir, ignore_errors=True)
+            return True
+
+        if _try_install_prebuilt_wheel(name, pkg_name, index_slug, release_tag, import_check):
+            return True
+
+        print(
+            f"[INFO] No working prebuilt wheel for {name} ({py_tag}/{cu_tag}/torch{torch_mm}); "
+            f"falling back to low-RAM source build (MAX_JOBS={safe_max_jobs})..."
+        )
+        if prepare_fn is not None:
+            prepare_fn()
         if clone_cmd is not None:
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
             rc = subprocess.run(clone_cmd, check=False).returncode
             if rc != 0:
                 msg = f"{name} clone failed (rc={rc})"
-                print(f"[WARN] {msg}")
+                print(f"[{'FAIL' if required else 'WARN'}] {msg}")
                 if required:
                     failed_steps.append(msg)
-                return
+                return False
         if eigen_subpath is not None:
             _ensure_eigen_headers(eigen_subpath)
+
+        build_env = os.environ.copy()
+        build_env["MAX_JOBS"] = safe_max_jobs
         res = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", str(target_dir)],
+            [sys.executable, "-m", "pip", "install", "-v", "--no-build-isolation", "--no-deps", str(target_dir)],
             capture_output=True,
             text=True,
+            env=build_env,
             check=False,
         )
         if res.returncode != 0:
-            tail = (res.stdout + "\n" + res.stderr)[-1800:]
-            print(f"[{'FAIL' if required else 'WARN'}] {name} build failed (rc={res.returncode}):\n{tail}")
+            tail = (res.stdout + "\n" + res.stderr).strip()[-3500:]
+            print(f"[{'FAIL' if required else 'WARN'}] {name} source build failed (rc={res.returncode}):\n{tail}")
             if required:
                 failed_steps.append(f"{name} build failed (rc={res.returncode})")
-        else:
-            print(f"[OK] Built {name}.")
+            return False
 
-    _build_ext(
+        ok_after, err_after = _verify_import(import_check)
+        if not ok_after:
+            print(f"[{'FAIL' if required else 'WARN'}] {name} built but failed import check:\n{err_after[-1500:]}")
+            if required:
+                failed_steps.append(f"{name} import failed after build")
+            return False
+        print(f"[OK] Built & verified {name} from source.")
+        return True
+
+    _install_ext(
         "nvdiffrast",
         "nvdiffrast",
+        "nvdiffrast",
+        "nvdiffrast-latest",
+        "import nvdiffrast.torch",
         ["git", "clone", "-b", "v0.4.0", "--depth", "1", "https://github.com/NVlabs/nvdiffrast.git", str(EXT_DIR / "nvdiffrast")],
         EXT_DIR / "nvdiffrast",
         required=True,
     )
-    _build_ext(
+    _install_ext(
         "CuMesh",
         "cumesh",
+        "cumesh",
+        "cumesh-latest",
+        "import cumesh",
         ["git", "clone", "--recursive", "https://github.com/JeffreyXiang/CuMesh.git", str(EXT_DIR / "CuMesh")],
         EXT_DIR / "CuMesh",
         required=True,
         eigen_subpath=EXT_DIR / "CuMesh" / "third_party" / "cubvh" / "third_party" / "eigen",
     )
-    _build_ext(
+    flex_ok = _install_ext(
         "FlexGEMM",
         "flex_gemm",
+        "flex-gemm",
+        "flex_gemm-latest",
+        "import flex_gemm",
         ["git", "clone", "--recursive", "https://github.com/JeffreyXiang/FlexGEMM.git", str(EXT_DIR / "FlexGEMM")],
         EXT_DIR / "FlexGEMM",
         required=True,
     )
+    if flex_ok:
+        _ensure_flex_gemm_autotune_cache()
 
-    ovoxel_src = TRELLIS_REPO_DIR / "o-voxel"
-    ovoxel_dst = EXT_DIR / "o-voxel"
-    if not _has_mod("o_voxel"):
+    def _prepare_ovoxel_src() -> None:
         if ovoxel_dst.exists():
             shutil.rmtree(ovoxel_dst, ignore_errors=True)
         shutil.copytree(ovoxel_src, ovoxel_dst)
         _ensure_eigen_headers(ovoxel_dst / "third_party" / "eigen")
-    _build_ext(
+
+    _install_ext(
         "o_voxel",
         "o_voxel",
+        "o-voxel",
+        "o_voxel-latest",
+        "import o_voxel, o_voxel.postprocess",
         None,
         ovoxel_dst,
         required=True,
         eigen_subpath=ovoxel_dst / "third_party" / "eigen",
+        prepare_fn=_prepare_ovoxel_src,
     )
 
     # Best-effort optional renderer (not required by o_voxel.postprocess.to_glb)
-    _build_ext(
+    _install_ext(
         "nvdiffrec",
         "nvdiffrec_render",
+        "nvdiffrec-render",
+        "nvdiffrec_render-latest",
+        "import nvdiffrec_render",
         ["git", "clone", "-b", "renderutils", "--depth", "1", "https://github.com/JeffreyXiang/nvdiffrec.git", str(EXT_DIR / "nvdiffrec")],
         EXT_DIR / "nvdiffrec",
         required=False,
@@ -1481,6 +1727,12 @@ trellis_info = {
     "model_id": TRELLIS_MODEL_ID,
     "hf_token": token,
     "attn_backend": attn_backend,
+    "runtime_matrix": {
+        "python": py_tag,
+        "torch": torch_mm,
+        "cuda": cu_tag,
+        "arch": os.environ.get("TORCH_CUDA_ARCH_LIST", ""),
+    },
     "failed_steps": failed_steps,
     "verify_error": verify_error,
 }
@@ -1605,6 +1857,7 @@ def validate_notebook(nb: dict) -> None:
         "/v1/3d/jobs",
         "IsolatedTrellisWorker",
         "trellis_info.json",
+        "pozzettiandrea.github.io/cuda-wheels",
     ]
     missing = [m for m in required_markers if m not in combined]
     if missing:
