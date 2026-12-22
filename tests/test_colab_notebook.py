@@ -886,6 +886,9 @@ def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
         "autotune_cache.json",
         '"-v"',
         "MAX_JOBS",
+        "trellis2_venv",
+        "python_bin",
+        "transformers==4.57.3",
     ):
         assert marker in cell7, f"Cell 7 missing expected marker: {marker}"
 
@@ -897,6 +900,7 @@ def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
         "/v1/3d/generations",
         "--trellis-worker",
         "microsoft/TRELLIS.2-4B",
+        "_resolve_worker_python",
     ):
         assert marker in bridge_text, f"gpu_bridge.py missing 3D marker: {marker}"
 

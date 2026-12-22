@@ -1213,6 +1213,8 @@ from pathlib import Path
 TRELLIS_REPO_URL = "https://github.com/microsoft/TRELLIS.2.git"
 TRELLIS_REPO_DIR = Path("/content/TRELLIS.2")
 TRELLIS_MODEL_ID = "microsoft/TRELLIS.2-4B"
+TRELLIS_VENV_DIR = Path("/content/trellis2_venv")
+TRELLIS_PYTHON = TRELLIS_VENV_DIR / "bin" / "python"
 EXT_DIR = Path("/tmp/extensions")
 CUDA_WHEELS_INDEX_BASE = "https://pozzettiandrea.github.io/cuda-wheels"
 CUDA_WHEELS_RELEASES_BASE = "https://github.com/PozzettiAndrea/cuda-wheels/releases/expanded_assets"
@@ -1238,14 +1240,67 @@ else:
         "Accept their terms on HF and paste HF_TOKEN above (or store it in Colab Secrets) if downloads fail with 401/403."
     )
 
-def _has_mod(mod_name: str) -> bool:
-    return importlib.util.find_spec(mod_name) is not None
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("PYTHONHOME", None)
+    env["PYTHONNOUSERSITE"] = "1"
+    if extra:
+        env.update(extra)
+    return env
 
-def _verify_import(import_stmt: str) -> tuple[bool, str]:
+def _detect_driver_cuda_version() -> tuple[int, int]:
+    """Read driver max CUDA version (major, minor) from nvidia-smi."""
+    try:
+        out = subprocess.check_output(["nvidia-smi"], text=True, stderr=subprocess.STDOUT)
+        m = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return (12, 8)
+
+def _detect_gpu_capability() -> tuple[int, int, str]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"],
+            text=True,
+            stderr=subprocess.STDOUT,
+        ).strip()
+        if out:
+            first = out.splitlines()[0]
+            name, cc = [p.strip() for p in first.rsplit(",", 1)]
+            maj_s, min_s = cc.split(".", 1)
+            return int(maj_s), int(min_s), name
+    except Exception:
+        pass
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            maj, mn = torch.cuda.get_device_capability(0)
+            return int(maj), int(mn), torch.cuda.get_device_name(0)
+    except Exception:
+        pass
+    return (8, 9, "unknown")
+
+def _ensure_uv_cmd() -> list[str]:
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        return [uv_bin]
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "uv"],
+        check=True,
+    )
+    uv_bin = shutil.which("uv")
+    return [uv_bin] if uv_bin else [sys.executable, "-m", "uv"]
+
+def _verify_import(import_stmt: str, py_exe: str | None = None) -> tuple[bool, str]:
+    target = py_exe or (str(TRELLIS_PYTHON) if TRELLIS_PYTHON.is_file() else sys.executable)
     res = subprocess.run(
-        [sys.executable, "-c", import_stmt],
+        [target, "-c", import_stmt],
         capture_output=True,
         text=True,
+        env=_clean_env(),
         check=False,
     )
     out = (res.stdout + "\n" + res.stderr).strip()
@@ -1357,8 +1412,14 @@ def _try_install_prebuilt_wheel(
     index_slug: str,
     release_tag: str,
     import_check: str,
+    *,
+    uv_cmd: list[str],
+    target_python: str,
+    py_tag: str,
+    cu_tag: str,
+    torch_mm: str,
 ) -> bool:
-    """Install a matching prebuilt CUDA wheel from PozzettiAndrea/cuda-wheels and verify in a fresh subprocess."""
+    """Install a matching prebuilt CUDA wheel from PozzettiAndrea/cuda-wheels and verify in target venv."""
     if not cu_tag or not torch_mm:
         return False
     all_urls = _list_cuda_wheel_urls(index_slug, release_tag)
@@ -1371,24 +1432,26 @@ def _try_install_prebuilt_wheel(
         wheel_name = urllib.parse.unquote(wheel_url.rsplit("/", 1)[-1])
         print(f"--- Installing prebuilt wheel for {name}: {wheel_name} ---")
         res = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", wheel_url],
+            [*uv_cmd, "pip", "install", "--python", target_python, "--no-deps", "--reinstall", wheel_url],
             capture_output=True,
             text=True,
+            env=_clean_env(),
             check=False,
         )
         if res.returncode != 0:
             tail = (res.stdout + "\n" + res.stderr).strip()[-1800:]
-            print(f"[WARN] Prebuilt wheel pip install failed for {name} (rc={res.returncode}):\n{tail}")
+            print(f"[WARN] Prebuilt wheel install failed for {name} (rc={res.returncode}):\n{tail}")
             continue
-        ok, err_out = _verify_import(import_check)
+        ok, err_out = _verify_import(import_check, target_python)
         if ok:
             print(f"[OK] Installed & verified prebuilt {name} ({wheel_name}).")
             return True
         print(f"[WARN] Prebuilt {name} wheel installed but failed import check:\n{err_out[-1200:]}")
         subprocess.run(
-            [sys.executable, "-m", "pip", "uninstall", "-y", pkg_name],
+            [*uv_cmd, "pip", "uninstall", "--python", target_python, pkg_name],
             capture_output=True,
             text=True,
+            env=_clean_env(),
             check=False,
         )
     return False
@@ -1410,14 +1473,29 @@ failed_steps = []
 verify_error = ""
 attn_backend = "xformers"
 installed_ok = False
-py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+py_tag = "cp312"
 torch_ver = ""
 torch_mm = ""
 cu_tag = ""
-gpu_cc_major = 8
-gpu_cc_minor = 9
+gpu_cc_major, gpu_cc_minor, gpu_label = _detect_gpu_capability()
+driver_cuda = _detect_driver_cuda_version()
 total_ram_gb = _detect_total_ram_gb()
 safe_max_jobs = "2" if total_ram_gb >= 24.0 else "1"
+
+if driver_cuda >= (12, 8):
+    PIN_CU_TAG = "cu128"
+    PIN_TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
+    PIN_TORCH_SPEC = "torch==2.8.0+cu128"
+    PIN_TV_SPEC = "torchvision==0.23.0+cu128"
+    PIN_XFORMERS_SPEC = "xformers==0.0.32.post2"
+    PIN_TORCH_MM = "2.8"
+else:
+    PIN_CU_TAG = "cu126"
+    PIN_TORCH_INDEX = "https://download.pytorch.org/whl/cu126"
+    PIN_TORCH_SPEC = "torch==2.6.0+cu126"
+    PIN_TV_SPEC = "torchvision==0.21.0+cu126"
+    PIN_XFORMERS_SPEC = "xformers==0.0.29.post3"
+    PIN_TORCH_MM = "2.6"
 
 if INSTALL_TRELLIS2:
     t0 = time.time()
@@ -1426,41 +1504,26 @@ if INSTALL_TRELLIS2:
     os.environ["CUDA_HOME"] = "/usr/local/cuda"
     os.environ["PYTHONNOUSERSITE"] = "1"
     os.environ["MAX_JOBS"] = safe_max_jobs
+    os.environ["TORCH_CUDA_ARCH_LIST"] = f"{gpu_cc_major}.{gpu_cc_minor}"
 
-    try:
-        import torch
+    print(
+        f"Host Colab Python {sys.version_info.major}.{sys.version_info.minor} | "
+        f"GPU={gpu_label} (SM {gpu_cc_major}.{gpu_cc_minor}) | Driver CUDA {driver_cuda[0]}.{driver_cuda[1]} | "
+        f"RAM={total_ram_gb:.1f} GiB | MAX_JOBS={safe_max_jobs}"
+    )
+    print(
+        f"Isolating TRELLIS.2 in {TRELLIS_VENV_DIR} (Python 3.12 + {PIN_TORCH_SPEC}) — "
+        "100% prebuilt CUDA wheels, zero conflict with Qwen-Image-2.1 on host Python."
+    )
 
-        torch_ver = torch.__version__.split("+", 1)[0]
-        parts = torch_ver.split(".")
-        torch_mm = ".".join(parts[:2]) if len(parts) >= 2 else torch_ver
-        cu_raw = (getattr(torch.version, "cuda", None) or "").strip()
-        if cu_raw:
-            cu_tag = "cu" + cu_raw.replace(".", "")
-        if torch.cuda.is_available():
-            gpu_cc_major, gpu_cc_minor = torch.cuda.get_device_capability(0)
-            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{gpu_cc_major}.{gpu_cc_minor}"
-            gpu_label = torch.cuda.get_device_name(0)
-        else:
-            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{gpu_cc_major}.{gpu_cc_minor}"
-            gpu_label = "no-cuda"
-        print(
-            f"Runtime matrix: python={py_tag} | torch={torch.__version__} (mm={torch_mm}) | "
-            f"cuda={cu_tag or 'none'} | arch={gpu_cc_major}.{gpu_cc_minor} ({gpu_label}) | "
-            f"machine={platform.machine()} | glibc={platform.libc_ver()} | "
-            f"RAM={total_ram_gb:.1f} GiB | MAX_JOBS={safe_max_jobs}"
-        )
-    except Exception as exc:
-        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{gpu_cc_major}.{gpu_cc_minor}"
-        print(f"Warning: could not detect full runtime matrix ({exc}); defaulting TORCH_CUDA_ARCH_LIST=8.9")
-
-    print("\n=== [1/5] Installing system dependencies (incl. libeigen3-dev) ===")
+    print("\n=== [1/6] Installing system dependencies (incl. libeigen3-dev) ===")
     subprocess.run(
         "apt-get update -qq && apt-get install -y -qq ninja-build libopenexr-dev libgl1-mesa-dev libjpeg-dev libeigen3-dev >/dev/null",
         shell=True,
         check=False,
     )
 
-    print(f"\n=== [2/5] Preparing {TRELLIS_REPO_DIR} ===")
+    print(f"\n=== [2/6] Preparing {TRELLIS_REPO_DIR} ===")
     if not TRELLIS_REPO_DIR.exists():
         subprocess.run(
             ["git", "clone", "--recursive", TRELLIS_REPO_URL, str(TRELLIS_REPO_DIR)],
@@ -1474,8 +1537,56 @@ if INSTALL_TRELLIS2:
     )
     _ensure_eigen_headers(TRELLIS_REPO_DIR / "o-voxel" / "third_party" / "eigen")
 
-    print("\n=== [3/5] Installing Python dependencies (preserving torch/transformers/diffusers) ===")
+    print(f"\n=== [3/6] Creating isolated Python 3.12 venv at {TRELLIS_VENV_DIR} ===")
+    uv_cmd = _ensure_uv_cmd()
+    if not TRELLIS_PYTHON.is_file():
+        subprocess.run(
+            [*uv_cmd, "venv", str(TRELLIS_VENV_DIR), "--python", "3.12", "--seed"],
+            check=True,
+        )
+    else:
+        print(f"Reusing existing venv at {TRELLIS_VENV_DIR}")
+
+    target_python = str(TRELLIS_PYTHON)
+    res_torch = subprocess.run(
+        [
+            *uv_cmd,
+            "pip",
+            "install",
+            "--python",
+            target_python,
+            "--index-url",
+            PIN_TORCH_INDEX,
+            PIN_TORCH_SPEC,
+            PIN_TV_SPEC,
+        ],
+        capture_output=True,
+        text=True,
+        env=_clean_env(),
+        check=False,
+    )
+    if res_torch.returncode != 0:
+        print((res_torch.stdout + "\n" + res_torch.stderr)[-2000:])
+        failed_steps.append(f"venv_torch (rc={res_torch.returncode})")
+
     py_deps = [
+        # Pinned to prevent uv from upgrading torch/torchvision
+        PIN_TORCH_SPEC,
+        PIN_TV_SPEC,
+        # Isolated worker HTTP runtime
+        "fastapi",
+        "httpx",
+        "pydantic",
+        # TRELLIS.2 + HF runtime
+        "transformers==4.57.3",
+        "huggingface-hub",
+        "safetensors",
+        "accelerate",
+        "einops",
+        "pillow",
+        "scipy",
+        "scikit-image",
+        "pandas",
         "imageio",
         "imageio-ffmpeg",
         "tqdm",
@@ -1492,50 +1603,98 @@ if INSTALL_TRELLIS2:
         "rembg",
         "onnxruntime-gpu",
     ]
-    res_py = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *py_deps], check=False)
+    res_py = subprocess.run(
+        [
+            *uv_cmd,
+            "pip",
+            "install",
+            "--python",
+            target_python,
+            "--extra-index-url",
+            PIN_TORCH_INDEX,
+            "--index-strategy",
+            "unsafe-best-match",
+            *py_deps,
+        ],
+        capture_output=True,
+        text=True,
+        env=_clean_env(),
+        check=False,
+    )
     if res_py.returncode != 0:
+        print((res_py.stdout + "\n" + res_py.stderr)[-2000:])
         failed_steps.append(f"python_deps (rc={res_py.returncode})")
 
-    if not _has_mod("utils3d"):
+    if not _verify_import("import utils3d", target_python)[0]:
         res_u3d = subprocess.run(
             [
-                sys.executable,
-                "-m",
+                *uv_cmd,
                 "pip",
                 "install",
-                "-q",
+                "--python",
+                target_python,
                 "--no-deps",
                 "git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8",
             ],
+            capture_output=True,
+            text=True,
+            env=_clean_env(),
             check=False,
         )
         if res_u3d.returncode != 0:
+            print((res_u3d.stdout + "\n" + res_u3d.stderr)[-1500:])
             failed_steps.append(f"utils3d (rc={res_u3d.returncode})")
 
-    print("\n=== [4/5] Selecting fast attention backend (SM-aware flash_attn wheel or xformers) ===")
+    # Probe exact runtime matrix inside the isolated venv
+    probe_code = (
+        "import json, sys, torch; "
+        "v=torch.__version__.split('+',1)[0]; "
+        "p=v.split('.'); "
+        "cu=(getattr(torch.version,'cuda',None) or '').replace('.',''); "
+        "print(json.dumps({'py':f'cp{sys.version_info.major}{sys.version_info.minor}',"
+        "'torch':v,'torch_mm':'.'.join(p[:2]),'cu':f'cu{cu}' if cu else ''}))"
+    )
+    probe = subprocess.run(
+        [target_python, "-c", probe_code],
+        capture_output=True,
+        text=True,
+        env=_clean_env(),
+        check=False,
+    )
+    if probe.returncode == 0:
+        pinfo = json.loads(probe.stdout.strip().splitlines()[-1])
+        py_tag = pinfo["py"]
+        torch_ver = pinfo["torch"]
+        torch_mm = pinfo["torch_mm"]
+        cu_tag = pinfo["cu"]
+    else:
+        py_tag = "cp312"
+        torch_mm = PIN_TORCH_MM
+        cu_tag = PIN_CU_TAG
+        print(f"[WARN] Could not probe venv torch matrix: {probe.stderr[-500:]}")
+    print(f"Venv runtime matrix: python={py_tag} | torch={torch_ver or torch_mm} (mm={torch_mm}) | cuda={cu_tag}")
+
+    print("\n=== [4/6] Selecting fast attention backend (SM-aware flash_attn wheel or xformers) ===")
     if gpu_cc_major >= 8:
-        if _verify_import("import flash_attn")[0]:
+        if _verify_import("import flash_attn", target_python)[0]:
             attn_backend = "flash_attn"
-            print("Using existing flash_attn installation.")
+            print("Using existing flash_attn installation in venv.")
         elif _try_install_prebuilt_wheel(
             "flash_attn",
             "flash-attn",
             "flash-attn",
             "flash_attn-latest",
             "import flash_attn",
+            uv_cmd=uv_cmd,
+            target_python=target_python,
+            py_tag=py_tag,
+            cu_tag=cu_tag,
+            torch_mm=torch_mm,
         ):
             attn_backend = "flash_attn"
         else:
-            res_fa = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "flash-attn"],
-                check=False,
-            )
-            if res_fa.returncode == 0 and _verify_import("import flash_attn")[0]:
-                attn_backend = "flash_attn"
-                print("Installed prebuilt flash_attn wheel from PyPI.")
-            else:
-                attn_backend = "xformers"
-                print("No compatible prebuilt flash_attn wheel; falling back to xformers...")
+            attn_backend = "xformers"
+            print("No compatible prebuilt flash_attn wheel; falling back to xformers...")
     else:
         attn_backend = "xformers"
         print(
@@ -1544,24 +1703,35 @@ if INSTALL_TRELLIS2:
         )
 
     if attn_backend == "xformers":
-        if not _verify_import("import xformers")[0]:
+        if not _verify_import("import xformers", target_python)[0]:
             res_xf = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "xformers"],
+                [
+                    *uv_cmd,
+                    "pip",
+                    "install",
+                    "--python",
+                    target_python,
+                    "--no-deps",
+                    "--extra-index-url",
+                    PIN_TORCH_INDEX,
+                    "--index-strategy",
+                    "unsafe-best-match",
+                    PIN_XFORMERS_SPEC,
+                ],
+                capture_output=True,
+                text=True,
+                env=_clean_env(),
                 check=False,
             )
-            if res_xf.returncode != 0 and torch_ver:
-                res_xf = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-q", "xformers", f"torch=={torch_ver}"],
-                    check=False,
-                )
             if res_xf.returncode != 0:
+                print((res_xf.stdout + "\n" + res_xf.stderr)[-1500:])
                 failed_steps.append(f"xformers (rc={res_xf.returncode})")
-        if _verify_import("import xformers")[0]:
+        if _verify_import("import xformers", target_python)[0]:
             print("Using xformers attention backend (ATTN_BACKEND=xformers).")
         else:
             failed_steps.append("attention_backend (neither flash_attn nor xformers importable)")
 
-    print("\n=== [5/5] Installing TRELLIS.2 CUDA extensions (prebuilt wheels first, low-RAM fallback) ===")
+    print("\n=== [5/6] Installing TRELLIS.2 CUDA extensions (prebuilt cp312 wheels first) ===")
     EXT_DIR.mkdir(parents=True, exist_ok=True)
     ovoxel_src = TRELLIS_REPO_DIR / "o-voxel"
     ovoxel_dst = EXT_DIR / "o-voxel"
@@ -1579,12 +1749,23 @@ if INSTALL_TRELLIS2:
         eigen_subpath: Path | None = None,
         prepare_fn=None,
     ) -> bool:
-        ok, _ = _verify_import(import_check)
+        ok, _ = _verify_import(import_check, target_python)
         if ok:
-            print(f"[OK] {name} already importable.")
+            print(f"[OK] {name} already importable in venv.")
             return True
 
-        if _try_install_prebuilt_wheel(name, pkg_name, index_slug, release_tag, import_check):
+        if _try_install_prebuilt_wheel(
+            name,
+            pkg_name,
+            index_slug,
+            release_tag,
+            import_check,
+            uv_cmd=uv_cmd,
+            target_python=target_python,
+            py_tag=py_tag,
+            cu_tag=cu_tag,
+            torch_mm=torch_mm,
+        ):
             return True
 
         print(
@@ -1606,10 +1787,9 @@ if INSTALL_TRELLIS2:
         if eigen_subpath is not None:
             _ensure_eigen_headers(eigen_subpath)
 
-        build_env = os.environ.copy()
-        build_env["MAX_JOBS"] = safe_max_jobs
+        build_env = _clean_env({"MAX_JOBS": safe_max_jobs})
         res = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-v", "--no-build-isolation", "--no-deps", str(target_dir)],
+            [target_python, "-m", "pip", "install", "-v", "--no-build-isolation", "--no-deps", str(target_dir)],
             capture_output=True,
             text=True,
             env=build_env,
@@ -1622,7 +1802,7 @@ if INSTALL_TRELLIS2:
                 failed_steps.append(f"{name} build failed (rc={res.returncode})")
             return False
 
-        ok_after, err_after = _verify_import(import_check)
+        ok_after, err_after = _verify_import(import_check, target_python)
         if not ok_after:
             print(f"[{'FAIL' if required else 'WARN'}] {name} built but failed import check:\n{err_after[-1500:]}")
             if required:
@@ -1696,34 +1876,52 @@ if INSTALL_TRELLIS2:
         required=False,
     )
 
-    # Real fresh-subprocess import verification matching gpu_bridge.py exactly
+    print("\n=== [6/6] Verifying full TRELLIS.2 worker imports inside venv ===")
     verify_code = (
         "import os, sys; "
         f"sys.path.insert(0, {str(TRELLIS_REPO_DIR)!r}); "
         f"os.environ['ATTN_BACKEND'] = {attn_backend!r}; "
         f"os.environ['SPARSE_ATTN_BACKEND'] = {attn_backend!r}; "
+        "import fastapi, httpx, pydantic, PIL, transformers; "
         "import utils3d, nvdiffrast.torch, cumesh, flex_gemm, o_voxel, o_voxel.postprocess; "
         "from trellis2.pipelines import Trellis2ImageTo3DPipeline; "
         "print('ALL_TRELLIS2_IMPORTS_OK')"
     )
-    ver = subprocess.run([sys.executable, "-c", verify_code], capture_output=True, text=True, check=False)
+    ver = subprocess.run(
+        [target_python, "-c", verify_code],
+        capture_output=True,
+        text=True,
+        env=_clean_env(),
+        check=False,
+    )
     installed_ok = ver.returncode == 0 and "ALL_TRELLIS2_IMPORTS_OK" in ver.stdout
     if installed_ok:
-        print(f"\nALL_TRELLIS2_IMPORTS_OK (attn_backend={attn_backend}, elapsed {time.time() - t0:.1f}s)")
+        print(f"\nALL_TRELLIS2_IMPORTS_OK (venv={TRELLIS_VENV_DIR}, attn_backend={attn_backend}, elapsed {time.time() - t0:.1f}s)")
     else:
         verify_error = (ver.stdout + "\n" + ver.stderr).strip()[-2000:]
         print(f"\n[ERROR] TRELLIS.2 verification failed:\n{verify_error}")
 
 if PRECACHE_TRELLIS2_WEIGHTS and installed_ok:
-    from huggingface_hub import snapshot_download
-
     print(f"\n=== Pre-caching {TRELLIS_MODEL_ID} weights ===")
-    snapshot_download(repo_id=TRELLIS_MODEL_ID, token=token or None)
+    subprocess.run(
+        [
+            str(TRELLIS_PYTHON),
+            "-c",
+            (
+                "from huggingface_hub import snapshot_download; "
+                f"snapshot_download(repo_id={TRELLIS_MODEL_ID!r}, token={token or None!r})"
+            ),
+        ],
+        env=_clean_env(),
+        check=True,
+    )
     print(f"Pre-cached {TRELLIS_MODEL_ID}.")
 
 trellis_info = {
     "installed": bool(installed_ok),
     "repo_dir": str(TRELLIS_REPO_DIR),
+    "venv_dir": str(TRELLIS_VENV_DIR),
+    "python_bin": str(TRELLIS_PYTHON),
     "model_id": TRELLIS_MODEL_ID,
     "hf_token": token,
     "attn_backend": attn_backend,
@@ -1738,6 +1936,13 @@ trellis_info = {
 }
 Path("/content/trellis_info.json").write_text(json.dumps(trellis_info, indent=2), encoding="utf-8")
 print("Wrote /content/trellis_info.json")
+
+bridge_file = Path("/content/gpu_bridge.py")
+if installed_ok and bridge_file.exists() and "_resolve_worker_python" not in bridge_file.read_text(encoding="utf-8", errors="ignore"):
+    print(
+        "\n[TIP] Re-run Cell 4 once so the running GPU Bridge picks up the isolated "
+        f"TRELLIS.2 Python 3.12 venv ({TRELLIS_PYTHON})."
+    )
 
 if INSTALL_TRELLIS2 and not installed_ok:
     raise RuntimeError(
@@ -1858,6 +2063,8 @@ def validate_notebook(nb: dict) -> None:
         "IsolatedTrellisWorker",
         "trellis_info.json",
         "pozzettiandrea.github.io/cuda-wheels",
+        "trellis2_venv",
+        "_resolve_worker_python",
     ]
     missing = [m for m in required_markers if m not in combined]
     if missing:

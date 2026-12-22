@@ -1886,12 +1886,25 @@ class IsolatedTrellisWorker:
     def is_process_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    def _resolve_worker_python(self, info: dict[str, Any] | None = None) -> str:
+        """Resolve the Python executable for the isolated TRELLIS.2 worker."""
+        resolved_info = info if info is not None else _read_json_file("/content/trellis_info.json")
+        cand = str(resolved_info.get("python_bin") or "").strip()
+        if cand and Path(cand).is_file():
+            return cand
+        return sys.executable
+
     def is_installed(self) -> bool:
         if self._worker_cmd_factory is not None:
             return True
         info = _read_json_file("/content/trellis_info.json")
         if "installed" in info:
-            return bool(info["installed"])
+            if not bool(info["installed"]):
+                return False
+            python_bin = str(info.get("python_bin") or "").strip()
+            if python_bin and not Path(python_bin).is_file():
+                return False
+            return True
         return Path(self.config.trellis_code_dir or TRELLIS_LOCAL_REPO_DIR).exists()
 
     @property
@@ -1905,9 +1918,14 @@ class IsolatedTrellisWorker:
         content = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
         return "\n".join(content[-lines:])
 
-    def _default_worker_cmd(self, port: int, _secret: str) -> list[str]:
+    def _default_worker_cmd(
+        self,
+        port: int,
+        _secret: str,
+        info: dict[str, Any] | None = None,
+    ) -> list[str]:
         return [
-            sys.executable,
+            self._resolve_worker_python(info),
             str(Path(__file__).resolve()),
             "--trellis-worker",
             "--host",
@@ -1936,10 +1954,16 @@ class IsolatedTrellisWorker:
         cmd = (
             self._worker_cmd_factory(port, worker_secret)
             if self._worker_cmd_factory is not None
-            else self._default_worker_cmd(port, worker_secret)
+            else self._default_worker_cmd(port, worker_secret, info=info)
         )
 
         env = os.environ.copy()
+        env.pop("PYTHONHOME", None)
+        env["PYTHONNOUSERSITE"] = "1"
+        if self._worker_cmd_factory is None and cmd and cmd[0] != sys.executable:
+            py_path = Path(cmd[0])
+            env["VIRTUAL_ENV"] = str(py_path.parent.parent)
+            env["PATH"] = f"{py_path.parent}{os.pathsep}{env.get('PATH', '')}"
         env["TRELLIS_WORKER_SECRET"] = worker_secret
         env["TRELLIS_REPO_ID"] = repo_id
         env["TRELLIS_CODE_DIR"] = code_dir
@@ -1964,7 +1988,7 @@ class IsolatedTrellisWorker:
             }
             if os.name != "nt":
                 popen_kwargs["start_new_session"] = True
-            logger.info("Spawning isolated TRELLIS.2 worker on 127.0.0.1:%d...", port)
+            logger.info("Spawning isolated TRELLIS.2 worker (%s) on 127.0.0.1:%d...", cmd[0], port)
             proc = subprocess.Popen(cmd, **popen_kwargs)
         finally:
             log_fh.close()

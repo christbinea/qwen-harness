@@ -321,3 +321,30 @@ def test_trellis_attn_backend_and_import_error_diagnostics(monkeypatch: pytest.M
     monkeypatch.setattr(mod, "_read_json_file", lambda _p: {"installed": False, "repo_dir": str(repo_dir)})
     worker = mod.IsolatedTrellisWorker(mod.BridgeConfig(api_key="diag-key", trellis_code_dir=str(repo_dir)))
     assert worker.is_installed() is False
+
+
+def test_isolated_trellis_worker_uses_python_bin_from_trellis_info(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod = _load_gpu_bridge()
+    repo_dir = tmp_path / "TRELLIS.2"
+    repo_dir.mkdir()
+    fake_py = tmp_path / "trellis2_venv" / "bin" / "python"
+    fake_py.parent.mkdir(parents=True)
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # When python_bin exists, worker resolves to it and reports installed=True
+    info_ok = {"installed": True, "repo_dir": str(repo_dir), "python_bin": str(fake_py)}
+    monkeypatch.setattr(mod, "_read_json_file", lambda _p: info_ok)
+    worker = mod.IsolatedTrellisWorker(mod.BridgeConfig(api_key="venv-key", trellis_code_dir=str(repo_dir)))
+    assert worker.is_installed() is True
+    assert worker._resolve_worker_python() == str(fake_py)
+    assert worker._default_worker_cmd(19999, "sec", info=info_ok)[0] == str(fake_py)
+
+    # When python_bin is missing on disk, falls back to sys.executable and reports is_installed=False
+    missing_py = tmp_path / "missing_venv" / "bin" / "python"
+    info_missing = {"installed": True, "repo_dir": str(repo_dir), "python_bin": str(missing_py)}
+    monkeypatch.setattr(mod, "_read_json_file", lambda _p: info_missing)
+    assert worker.is_installed() is False
+    assert worker._resolve_worker_python() == sys.executable
+
