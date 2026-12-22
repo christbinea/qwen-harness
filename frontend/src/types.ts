@@ -1,4 +1,5 @@
-export type WorkbenchMode = 'harness' | 'studio' | 'memory' | 'mcp' | 'automations' | 'compute';
+export type WorkbenchMode = 'harness' | 'studio' | 'studio3d' | 'memory' | 'mcp' | 'automations' | 'compute';
+export type TrellisPipelineType = '512' | '1024_cascade' | '1536_cascade';
 export type InspectorTab = 'editor' | 'preview' | 'browser' | 'terminal' | 'changes';
 export type StudioGrade = 'evening' | 'light';
 export type HarnessMode = 'agent' | 'plan' | 'ask';
@@ -26,11 +27,14 @@ export interface GpuStatus {
   vram_used_mb: number;
   vram_total_mb: number;
   gpu_util: number;
-  active_mode: 'llm' | 'image' | 'both' | 'idle' | string;
+  active_mode: 'llm' | 'image' | '3d' | 'both' | 'idle' | string;
   llm_model: string;
   image_model: string;
+  model_3d?: string;
   llm_ready: boolean;
   image_ready: boolean;
+  trellis_ready?: boolean;
+  trellis_installed?: boolean;
   llm_ctx_size?: number | null;
   error?: string | null;
 }
@@ -78,6 +82,51 @@ export interface GeneratedImageItem {
   elapsed_s?: number;
   created_at?: string;
   source_path?: string;
+}
+
+export interface Generated3DModelItem {
+  id: string;
+  filename: string;
+  path: string;
+  url: string;
+  source_path?: string | null;
+  source_url?: string | null;
+  model: string;
+  pipeline_type: TrellisPipelineType | string;
+  texture_size: number;
+  decimation_target: number;
+  remesh: boolean;
+  seed?: number | null;
+  vertices: number;
+  faces: number;
+  size_bytes: number;
+  elapsed_s?: number | null;
+  note?: string | null;
+  created_at: string;
+}
+
+export interface Model3DGenerateOptions {
+  image_path?: string;
+  file?: File;
+  pipeline_type?: TrellisPipelineType | 'auto';
+  texture_size?: number;
+  decimation_target?: number;
+  remesh?: boolean;
+  preprocess_image?: boolean;
+  seed?: number | null;
+  ss_guidance_strength?: number;
+  ss_sampling_steps?: number;
+  slat_guidance_strength?: number;
+  slat_sampling_steps?: number;
+}
+
+export interface Model3DJobRecord {
+  job_id: string;
+  status: 'queued' | 'running' | 'done' | 'error' | string;
+  stage: string;
+  elapsed_s?: number;
+  model?: Generated3DModelItem | null;
+  error?: string | null;
 }
 
 export interface MemoryEventItem {

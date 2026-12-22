@@ -35,6 +35,7 @@ interface TopBarProps {
 const MODE_LABELS: Record<WorkbenchMode, string> = {
   harness: 'Agent harness',
   studio: 'Image studio',
+  studio3d: '3D studio',
   memory: 'Memory vault',
   mcp: 'MCP & tools',
   automations: 'Automations',

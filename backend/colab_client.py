@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -87,9 +87,12 @@ class ColabClient:
             "active_mode": "offline",
             "llm_model": "Qwen4-35B-A3B-Uncensored",
             "image_model": "Qwen-Image-2.1-Uncensored-Omni",
+            "model_3d": "microsoft/TRELLIS.2-4B",
             "llm_ctx_size": None,
             "llm_ready": False,
             "image_ready": False,
+            "trellis_ready": False,
+            "trellis_installed": False,
             "error": error,
         }
 
@@ -150,9 +153,12 @@ class ColabClient:
                 "active_mode": str(data.get("active_mode", "idle")),
                 "llm_model": str(data.get("llm_model", "Qwen4-35B-A3B-Uncensored")),
                 "image_model": str(data.get("image_model", "Qwen-Image-2.1-Uncensored-Omni")),
+                "model_3d": str(data.get("model_3d", "microsoft/TRELLIS.2-4B")),
                 "llm_ctx_size": llm_ctx_size,
                 "llm_ready": bool(data.get("llm_ready", False)),
                 "image_ready": bool(data.get("image_ready", False)),
+                "trellis_ready": bool(data.get("trellis_ready", False)),
+                "trellis_installed": bool(data.get("trellis_installed", False)),
                 "error": data.get("error"),
             }
         except httpx.TimeoutException:
@@ -164,7 +170,7 @@ class ColabClient:
 
     async def set_gpu_mode(self, mode: str) -> dict[str, Any]:
         url = self._require_base_url()
-        if mode not in ("llm", "image", "both", "idle"):
+        if mode not in ("llm", "image", "3d", "both", "idle"):
             raise ColabBridgeError(f"Unsupported GPU mode: {mode}", status_code=400)
 
         timeout = httpx.Timeout(connect=10.0, read=180.0, write=10.0, pool=10.0)
@@ -559,3 +565,166 @@ class ColabClient:
             action_label="editing",
             write_timeout=60.0,
         )
+
+    # ------------------------------------------------------------------
+    # TRELLIS.2-4B Image-to-3D (Async Jobs + Sync Fallback)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_3d_response(data: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
+        items = data.get("data")
+        first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else data
+        glb_b64 = first.get("glb_b64") or data.get("glb_b64") or ""
+        if not glb_b64:
+            raise ColabBridgeError("Colab 3D response did not include glb_b64 payload.", status_code=502)
+        return {
+            "glb_b64": str(glb_b64),
+            "seed": first.get("seed", defaults.get("seed")),
+            "pipeline_type": str(first.get("pipeline_type") or defaults.get("pipeline_type") or "1024_cascade"),
+            "texture_size": int(first.get("texture_size") or defaults.get("texture_size") or 2048),
+            "decimation_target": int(first.get("decimation_target") or defaults.get("decimation_target") or 300000),
+            "remesh": bool(first.get("remesh", defaults.get("remesh", True))),
+            "vertices": int(first.get("vertices") or 0),
+            "faces": int(first.get("faces") or 0),
+            "size_bytes": int(first.get("size_bytes") or 0),
+            "elapsed_s": float(first.get("elapsed_s") or 0.0),
+            "model": str(data.get("model") or "microsoft/TRELLIS.2-4B"),
+            "note": data.get("note"),
+        }
+
+    async def generate_3d_from_image(
+        self,
+        image_b64: str,
+        *,
+        pipeline_type: str = "auto",
+        seed: int | None = None,
+        texture_size: int = 2048,
+        decimation_target: int = 300000,
+        remesh: bool = True,
+        preprocess_image: bool = True,
+        ss_guidance_strength: float = 7.5,
+        ss_sampling_steps: int = 12,
+        slat_guidance_strength: float = 7.5,
+        slat_sampling_steps: int = 12,
+        on_stage: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        url = self._require_base_url()
+        clean_b64 = image_b64.split(",", 1)[1] if image_b64.startswith("data:") and "," in image_b64 else image_b64
+        payload: dict[str, Any] = {
+            "image_b64": clean_b64,
+            "pipeline_type": pipeline_type or "auto",
+            "texture_size": int(texture_size),
+            "decimation_target": int(decimation_target),
+            "remesh": bool(remesh),
+            "preprocess_image": bool(preprocess_image),
+            "ss_guidance_strength": float(ss_guidance_strength),
+            "ss_sampling_steps": int(ss_sampling_steps),
+            "slat_guidance_strength": float(slat_guidance_strength),
+            "slat_sampling_steps": int(slat_sampling_steps),
+        }
+        if seed is not None:
+            payload["seed"] = int(seed)
+
+        submit_timeout = httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=15.0)
+        poll_timeout = httpx.Timeout(connect=10.0, read=20.0, write=10.0, pool=10.0)
+        sync_timeout = httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0)
+        headers = self._headers()
+        job_timeout_s = max(self.job_timeout_s, 900.0)
+
+        try:
+            async with httpx.AsyncClient(timeout=submit_timeout, follow_redirects=True) as client:
+                submit_resp = await client.post(
+                    f"{url}/v1/3d/jobs",
+                    headers=headers,
+                    json=payload,
+                )
+                if submit_resp.status_code in (404, 405):
+                    if on_stage:
+                        on_stage("generating_3d_geometry")
+                    sync_resp = await client.post(
+                        f"{url}/v1/3d/generations",
+                        headers=headers,
+                        json=payload,
+                        timeout=sync_timeout,
+                    )
+                    if sync_resp.status_code >= 400:
+                        raise ColabBridgeError(self._extract_error(sync_resp), status_code=sync_resp.status_code)
+                    return self._normalize_3d_response(sync_resp.json(), payload)
+
+                if submit_resp.status_code >= 400:
+                    raise ColabBridgeError(self._extract_error(submit_resp), status_code=submit_resp.status_code)
+
+                job_data = submit_resp.json()
+                status = str(job_data.get("status") or "").lower()
+                if status in ("done", "completed", "succeeded"):
+                    result_payload = job_data.get("result") if isinstance(job_data.get("result"), dict) else job_data
+                    return self._normalize_3d_response(result_payload, payload)
+                if status in ("error", "failed"):
+                    raise ColabBridgeError(str(job_data.get("error") or "Colab 3D job failed."), status_code=500)
+
+                job_id = str(job_data.get("job_id") or "").strip()
+                if not job_id:
+                    raise ColabBridgeError("Colab GPU Bridge returned no job_id for 3D job.", status_code=502)
+
+                deadline = time.monotonic() + job_timeout_s
+                consecutive_transient = 0
+                first_poll = True
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ColabBridgeError("Timed out waiting for TRELLIS.2 3D generation on Colab.", status_code=504)
+                    delay = min(0.2, self.job_poll_interval) if first_poll else self.job_poll_interval
+                    first_poll = False
+                    await asyncio.sleep(min(delay, remaining))
+
+                    try:
+                        poll_resp = await client.get(
+                            f"{url}/v1/3d/jobs/{job_id}",
+                            headers=headers,
+                            timeout=poll_timeout,
+                        )
+                    except (httpx.TimeoutException, httpx.HTTPError) as exc:
+                        consecutive_transient += 1
+                        if consecutive_transient >= self.MAX_POLL_TRANSIENT_ERRORS:
+                            raise ColabBridgeError(
+                                f"Lost connection to Colab while polling 3D job: {exc}",
+                                status_code=503,
+                            ) from exc
+                        continue
+
+                    if poll_resp.status_code in (401, 403):
+                        raise ColabBridgeError(self._extract_error(poll_resp), status_code=poll_resp.status_code)
+                    if poll_resp.status_code == 404:
+                        raise ColabBridgeError(
+                            f"Colab 3D job '{job_id}' was not found (bridge may have restarted). Please retry.",
+                            status_code=502,
+                        )
+                    if poll_resp.status_code in (502, 503, 504):
+                        consecutive_transient += 1
+                        if consecutive_transient >= self.MAX_POLL_TRANSIENT_ERRORS:
+                            raise ColabBridgeError(self._extract_error(poll_resp), status_code=poll_resp.status_code)
+                        continue
+                    if poll_resp.status_code >= 400:
+                        raise ColabBridgeError(self._extract_error(poll_resp), status_code=poll_resp.status_code)
+
+                    consecutive_transient = 0
+                    poll_data = poll_resp.json()
+                    if on_stage and isinstance(poll_data.get("stage"), str):
+                        on_stage(poll_data["stage"])
+
+                    poll_status = str(poll_data.get("status") or "").lower()
+                    if poll_status in ("done", "completed", "succeeded"):
+                        result_payload = (
+                            poll_data.get("result")
+                            if isinstance(poll_data.get("result"), dict)
+                            else poll_data
+                        )
+                        return self._normalize_3d_response(result_payload, payload)
+                    if poll_status in ("error", "failed"):
+                        raise ColabBridgeError(str(poll_data.get("error") or "Colab 3D job failed."), status_code=500)
+        except ColabBridgeError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise ColabBridgeError("Timed out waiting for TRELLIS.2 3D generation on Colab.", status_code=504) from exc
+        except httpx.HTTPError as exc:
+            raise ColabBridgeError(f"Failed to reach Colab 3D endpoint: {exc}", status_code=503) from exc

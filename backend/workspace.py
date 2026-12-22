@@ -26,6 +26,8 @@ mimetypes.add_type("application/json", ".json")
 mimetypes.add_type("image/svg+xml", ".svg")
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("model/gltf-binary", ".glb")
+mimetypes.add_type("model/gltf+json", ".gltf")
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 SKIP_DIR_NAMES = {".git", "node_modules", "__pycache__", ".venv", ".mypy_cache", ".pytest_cache"}
@@ -74,6 +76,10 @@ class WorkspaceManager:
     @property
     def images_dir(self) -> Path:
         return self.root / ".harness" / "images"
+
+    @property
+    def models3d_dir(self) -> Path:
+        return self.root / ".harness" / "models3d"
 
     @property
     def browser_dir(self) -> Path:
@@ -526,6 +532,166 @@ class WorkspaceManager:
 
             records.sort(key=lambda r: r.get("created_at") or "", reverse=True)
             return records
+
+    # ------------------------------------------------------------------
+    # 3D Studio Asset Gallery (.harness/models3d/)
+    # ------------------------------------------------------------------
+
+    def _models3d_meta_path(self) -> Path:
+        return self.models3d_dir / "models3d_meta.json"
+
+    def _load_models3d_meta(self) -> dict[str, dict[str, Any]]:
+        p = self._models3d_meta_path()
+        if not p.exists():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_models3d_meta(self, meta: dict[str, dict[str, Any]]) -> None:
+        self.models3d_dir.mkdir(parents=True, exist_ok=True)
+        self._models3d_meta_path().write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def save_generated_3d_model(
+        self,
+        glb_bytes: bytes,
+        *,
+        source_path: str | None = None,
+        source_image_bytes: bytes | None = None,
+        pipeline_type: str = "1024_cascade",
+        texture_size: int = 2048,
+        decimation_target: int = 300000,
+        remesh: bool = True,
+        seed: int | None = None,
+        vertices: int = 0,
+        faces: int = 0,
+        elapsed_s: float | None = None,
+        model: str = "microsoft/TRELLIS.2-4B",
+        note: str | None = None,
+        filename: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a generated .glb mesh (and optional source thumbnail) inside .harness/models3d/."""
+        with self._lock:
+            self.models3d_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            short_id = uuid.uuid4().hex[:8]
+            out_name = filename or f"mesh_{stamp}_{short_id}.glb"
+            if not out_name.lower().endswith(".glb"):
+                out_name = f"{out_name}.glb"
+            target = self.models3d_dir / out_name
+            target.write_bytes(glb_bytes)
+
+            eff_source_path = source_path
+            if not eff_source_path and source_image_bytes:
+                src_name = f"src_{stamp}_{short_id}.png"
+                src_target = self.models3d_dir / src_name
+                src_target.write_bytes(source_image_bytes)
+                eff_source_path = self.to_rel_posix(src_target)
+
+            rel = self.to_rel_posix(target)
+            record: dict[str, Any] = {
+                "id": target.stem,
+                "filename": target.name,
+                "path": rel,
+                "url": raw_file_url(rel),
+                "source_path": eff_source_path,
+                "source_url": raw_file_url(eff_source_path) if eff_source_path else None,
+                "model": model,
+                "pipeline_type": pipeline_type,
+                "texture_size": int(texture_size),
+                "decimation_target": int(decimation_target),
+                "remesh": bool(remesh),
+                "seed": seed,
+                "vertices": int(vertices or 0),
+                "faces": int(faces or 0),
+                "size_bytes": len(glb_bytes),
+                "elapsed_s": elapsed_s,
+                "note": note,
+                "created_at": _utc_now(),
+            }
+            meta = self._load_models3d_meta()
+            meta[target.name] = record
+            self._save_models3d_meta(meta)
+            return record
+
+    def list_3d_models(self) -> list[dict[str, Any]]:
+        """List all generated .glb assets in <workspace>/.harness/models3d/."""
+        with self._lock:
+            if not self.models3d_dir.exists():
+                return []
+            meta = self._load_models3d_meta()
+            records: list[dict[str, Any]] = []
+            for child in self.models3d_dir.iterdir():
+                if not child.is_file() or child.suffix.lower() != ".glb":
+                    continue
+                rel = self.to_rel_posix(child)
+                st = child.stat()
+                entry = dict(meta.get(child.name, {}))
+                if not entry:
+                    entry = {
+                        "id": child.stem,
+                        "filename": child.name,
+                        "path": rel,
+                        "url": raw_file_url(rel),
+                        "source_path": None,
+                        "source_url": None,
+                        "model": "microsoft/TRELLIS.2-4B",
+                        "pipeline_type": "1024_cascade",
+                        "texture_size": 2048,
+                        "decimation_target": 300000,
+                        "remesh": True,
+                        "seed": None,
+                        "vertices": 0,
+                        "faces": 0,
+                        "size_bytes": st.st_size,
+                        "elapsed_s": None,
+                        "note": None,
+                        "created_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                    }
+                else:
+                    entry["path"] = rel
+                    entry["url"] = raw_file_url(rel)
+                    entry["size_bytes"] = st.st_size
+                    if entry.get("source_path"):
+                        entry["source_url"] = raw_file_url(str(entry["source_path"]))
+                records.append(entry)
+            records.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+            return records
+
+    def delete_3d_model(self, model_id: str) -> bool:
+        """Delete a generated .glb asset (and its stored source thumbnail if owned)."""
+        clean_id = (model_id or "").strip()
+        if not clean_id:
+            return False
+        with self._lock:
+            if not self.models3d_dir.exists():
+                return False
+            meta = self._load_models3d_meta()
+            target: Path | None = None
+            for child in self.models3d_dir.iterdir():
+                if child.is_file() and child.suffix.lower() == ".glb" and (
+                    child.stem == clean_id or child.name == clean_id
+                ):
+                    target = child
+                    break
+            if target is None:
+                return False
+            entry = meta.pop(target.name, None)
+            target.unlink(missing_ok=True)
+            if isinstance(entry, dict) and entry.get("source_path"):
+                src_rel = str(entry["source_path"]).replace("\\", "/")
+                if src_rel.startswith(".harness/models3d/src_"):
+                    try:
+                        self.resolve_path(src_rel).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            self._save_models3d_meta(meta)
+            return True
 
     def create_folder(self, rel_path: str) -> dict[str, Any]:
         """Create a folder inside the active workspace."""

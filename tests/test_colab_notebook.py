@@ -853,4 +853,37 @@ def test_cell2_supports_split_gguf_shards() -> None:
         assert marker in cell2, f"Cell 2 missing split-GGUF marker: {marker}"
 
 
+def test_cell7_installs_trellis2_and_bridge_exposes_3d_endpoints() -> None:
+    """Verify Cell 7 installs microsoft/TRELLIS.2-4B and gpu_bridge exposes /v1/3d/jobs."""
+    nb = _load_notebook()
+    code_cells = [
+        "".join(c["source"]) if isinstance(c["source"], list) else str(c["source"])
+        for c in nb["cells"]
+        if c.get("cell_type") == "code"
+    ]
+    assert len(code_cells) >= 7, f"Expected at least 7 code cells, got {len(code_cells)}"
+    cell7 = code_cells[6]
+    ast.parse(_clean_cell_source_for_ast(cell7), filename="cell_7_trellis")
+
+    for marker in (
+        "microsoft/TRELLIS.2-4B",
+        "TRELLIS.2.git",
+        "o_voxel",
+        "HF_TOKEN",
+        "trellis_info.json",
+    ):
+        assert marker in cell7, f"Cell 7 missing expected marker: {marker}"
+
+    bridge_text = GPU_BRIDGE_PATH.read_text(encoding="utf-8")
+    for marker in (
+        "IsolatedTrellisWorker",
+        "Trellis2Engine",
+        "/v1/3d/jobs",
+        "/v1/3d/generations",
+        "--trellis-worker",
+        "microsoft/TRELLIS.2-4B",
+    ):
+        assert marker in bridge_text, f"gpu_bridge.py missing 3D marker: {marker}"
+
+
 

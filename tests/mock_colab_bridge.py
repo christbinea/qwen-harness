@@ -22,6 +22,7 @@ import hmac
 import io
 import json
 import socket
+import struct
 import threading
 import time
 from typing import Any
@@ -30,6 +31,64 @@ import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image, ImageDraw
+
+
+def _make_test_glb(seed: int = 1) -> bytes:
+    """Create a tiny valid glTF 2.0 binary (.glb) containing a single triangle."""
+    # 3 float32 positions (x, y, z) -> 36 bytes
+    s = 0.5 + (int(seed) % 5) * 0.05
+    pos = struct.pack(
+        "<9f",
+        -s, 0.0, 0.0,
+        s, 0.0, 0.0,
+        0.0, s * 1.4, 0.0,
+    )
+    bin_chunk = pos + (b"\x00" * ((4 - len(pos) % 4) % 4))
+    gltf = {
+        "asset": {"version": "2.0", "generator": "mock-trellis2"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [
+            {
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0},
+                        "mode": 4,
+                    }
+                ]
+            }
+        ],
+        "buffers": [{"byteLength": len(bin_chunk)}],
+        "bufferViews": [
+            {
+                "buffer": 0,
+                "byteOffset": 0,
+                "byteLength": len(pos),
+                "target": 34962,
+            }
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "byteOffset": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-s, 0.0, 0.0],
+                "max": [s, s * 1.4, 0.0],
+            }
+        ],
+    }
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    json_pad = (4 - len(json_bytes) % 4) % 4
+    json_chunk = json_bytes + (b" " * json_pad)
+
+    total_len = 12 + 8 + len(json_chunk) + 8 + len(bin_chunk)
+    header = struct.pack("<III", 0x46546C67, 2, total_len)
+    c0 = struct.pack("<II", len(json_chunk), 0x4E4F534A) + json_chunk
+    c1 = struct.pack("<II", len(bin_chunk), 0x004E4942) + bin_chunk
+    return header + c0 + c1
 
 
 def _render_test_png(width: int, height: int, seed: int, accent_shift: int = 0) -> bytes:
@@ -91,6 +150,9 @@ class MockColabBridgeState:
         self.gpu_util = 22
         self.llm_model = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF (AD-IQ3_S)"
         self.image_model = "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized (NF4-bnb + 4-step Turbo)"
+        self.model_3d = "microsoft/TRELLIS.2-4B"
+        self.trellis_installed = True
+        self.jobs_3d: dict[str, dict[str, Any]] = {}
         self.requests_log: list[dict[str, Any]] = []
 
 
@@ -147,8 +209,11 @@ def create_mock_colab_app(state: MockColabBridgeState) -> FastAPI:
             "active_mode": state.active_mode,
             "llm_model": state.llm_model,
             "image_model": state.image_model,
+            "model_3d": state.model_3d,
             "llm_ready": state.active_mode in ("llm", "both"),
             "image_ready": state.active_mode in ("image", "both"),
+            "trellis_ready": state.active_mode == "3d",
+            "trellis_installed": state.trellis_installed,
         }
 
     @app.get("/api/gpu/status")
@@ -162,10 +227,10 @@ def create_mock_colab_app(state: MockColabBridgeState) -> FastAPI:
         _verify_auth(authorization)
         body = await request.json()
         mode = body.get("mode", "llm")
-        if mode not in ("llm", "image", "both", "idle"):
+        if mode not in ("llm", "image", "3d", "both", "idle"):
             raise HTTPException(status_code=400, detail=f"Invalid mode: {mode}")
         state.active_mode = mode
-        state.vram_used_mb = {"llm": 14820, "image": 11400, "both": 20900, "idle": 420}[mode]
+        state.vram_used_mb = {"llm": 14820, "image": 11400, "3d": 16200, "both": 20900, "idle": 420}[mode]
         state.requests_log.append({"path": "/api/gpu/mode", "method": "POST", "body": body})
         return _status_payload()
 
@@ -179,6 +244,7 @@ def create_mock_colab_app(state: MockColabBridgeState) -> FastAPI:
             "data": [
                 {"id": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "object": "model", "created": now, "owned_by": "colab-bridge"},
                 {"id": "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized", "object": "model", "created": now, "owned_by": "colab-bridge"},
+                {"id": "microsoft/TRELLIS.2-4B", "object": "model", "created": now, "owned_by": "colab-bridge"},
             ],
         }
 
@@ -235,6 +301,69 @@ def create_mock_colab_app(state: MockColabBridgeState) -> FastAPI:
                 }
             ],
         }
+
+    def _build_3d_result(body: dict[str, Any]) -> dict[str, Any]:
+        seed = int(body.get("seed")) if body.get("seed") is not None else 1234
+        pipeline_type = str(body.get("pipeline_type") or "1024_cascade")
+        if pipeline_type == "auto":
+            pipeline_type = "1024_cascade"
+        glb_bytes = _make_test_glb(seed)
+        return {
+            "created": int(time.time()),
+            "model": state.model_3d,
+            "data": [
+                {
+                    "glb_b64": base64.b64encode(glb_bytes).decode("ascii"),
+                    "seed": seed,
+                    "pipeline_type": pipeline_type,
+                    "texture_size": int(body.get("texture_size") or 2048),
+                    "decimation_target": int(body.get("decimation_target") or 300000),
+                    "remesh": bool(body.get("remesh", True)),
+                    "vertices": 3,
+                    "faces": 1,
+                    "size_bytes": len(glb_bytes),
+                    "elapsed_s": 0.25,
+                }
+            ],
+        }
+
+    @app.post("/v1/3d/jobs", status_code=202)
+    async def create_3d_job(request: Request, authorization: str | None = Header(default=None)):
+        _verify_auth(authorization)
+        body = await request.json()
+        if not body.get("image_b64"):
+            raise HTTPException(status_code=400, detail="image_b64 is required")
+        state.active_mode = "3d"
+        state.vram_used_mb = 16200
+        sanitized = {k: ("<b64>" if k == "image_b64" else v) for k, v in body.items()}
+        state.requests_log.append({"path": "/v1/3d/jobs", "method": "POST", "body": sanitized})
+        job_id = f"job3d-{len(state.jobs_3d) + 1}"
+        state.jobs_3d[job_id] = {
+            "job_id": job_id,
+            "status": "done",
+            "stage": "done",
+            "result": _build_3d_result(body),
+            "error": None,
+        }
+        return JSONResponse(status_code=202, content={"job_id": job_id, "status": "queued", "stage": "queued"})
+
+    @app.get("/v1/3d/jobs/{job_id}")
+    async def get_3d_job(job_id: str, authorization: str | None = Header(default=None)):
+        _verify_auth(authorization)
+        rec = state.jobs_3d.get(job_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="3D job not found")
+        return rec
+
+    @app.post("/v1/3d/generations")
+    async def generate_3d_sync(request: Request, authorization: str | None = Header(default=None)):
+        _verify_auth(authorization)
+        body = await request.json()
+        if not body.get("image_b64"):
+            raise HTTPException(status_code=400, detail="image_b64 is required")
+        state.active_mode = "3d"
+        state.vram_used_mb = 16200
+        return _build_3d_result(body)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request, authorization: str | None = Header(default=None)):

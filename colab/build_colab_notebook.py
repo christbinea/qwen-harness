@@ -64,6 +64,7 @@ Self-contained Colab GPU backend powering your local **Qwen Harness** (`http://1
 ### Models Hosted
 1. **LLM (Chat, Thinking & Tool Calling):** [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) via `ggml-org/llama.cpp` (`b13005` CUDA 12.8 prebuilt binary with automatic source-build fallback) on private loopback port `18080`.
 2. **Image Generation & Image Editing:** [`chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized`](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized) (quantized transformer + **4-step Turbo LoRA** `chatrlabs-omni-turbo-4step-fp32.safetensors`) paired with base [`Qwen/Qwen-Image-2.1`](https://huggingface.co/Qwen/Qwen-Image-2.1) text encoder (`Qwen3-VL-8B`), processor, and VAE via Diffusers `QwenImage21Pipeline`.
+3. **Image-to-3D (PBR GLB Assets — Cell 7):** [`microsoft/TRELLIS.2-4B`](https://huggingface.co/microsoft/TRELLIS.2-4B) (`o_voxel.postprocess.to_glb`) running in its own subprocess-isolated worker with automatic `low_vram` offloading on L4 (24 GB) / T4 (15 GB).
 
 ### Automatic VRAM, Context & Quantization Strategy
 | Colab GPU | VRAM | Qwen4-35B-A3B GGUF | LLM Context Ladder (`-np 1 -ctk q4_0 -ctv q4_0`) | Qwen-Image-2.1 Transformer + Text Encoder | Residency Mode |
@@ -75,7 +76,7 @@ Self-contained Colab GPU backend powering your local **Qwen Harness** (`http://1
 
 > **Reliability:** `Qwen-Image-2.1` runs inside a subprocess-isolated child worker (reclaiming 100% VRAM on unload and keeping `gpu_bridge.py` online even if image inference fails), image jobs use Cloudflare-timeout-proof async polling (`/v1/images/jobs`), and Cell 4 runs a lightweight auto-restart supervisor checked automatically by Cell 5.
 
-> **How to use:** Select **Runtime -> Change runtime type -> L4 GPU** (or A100 / T4), click **Runtime -> Run all**, then copy the **Connection URL** and **Bearer Token** printed by Cell 5 into your local Qwen Harness (**Compute** tab).
+> **How to use:** Select **Runtime -> Change runtime type -> L4 GPU** (or A100 / T4), run Cells 1–5 (or Cells 1–4 + Cell 6 for Phone/GitHub Pages). Run **Cell 7** once if you want **3D Studio** (`microsoft/TRELLIS.2-4B`).
 """
 
     cell1_setup = '''
@@ -1190,6 +1191,156 @@ else:
 print(bar)
 '''
 
+    cell7_trellis = r'''
+# @title 7. (Optional — 3D Studio) Install & Pre-Cache microsoft/TRELLIS.2-4B
+INSTALL_TRELLIS2 = True  # @param {type:"boolean"}
+PRECACHE_TRELLIS2_WEIGHTS = False  # @param {type:"boolean"}
+HF_TOKEN = ""  # @param {type:"string"}
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TRELLIS_REPO_URL = "https://github.com/microsoft/TRELLIS.2.git"
+TRELLIS_REPO_DIR = Path("/content/TRELLIS.2")
+TRELLIS_MODEL_ID = "microsoft/TRELLIS.2-4B"
+
+token = HF_TOKEN.strip() or os.environ.get("HF_TOKEN", "").strip()
+if not token:
+    try:
+        from google.colab import userdata  # type: ignore
+
+        token = (userdata.get("HF_TOKEN") or "").strip()
+    except Exception:
+        pass
+
+if token:
+    os.environ["HF_TOKEN"] = token
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = token
+    print("HF_TOKEN configured for gated TRELLIS.2 dependencies (dinov3 / RMBG-2.0).")
+else:
+    print(
+        "Tip: microsoft/TRELLIS.2-4B uses gated Hugging Face helpers "
+        "(facebook/dinov3-vitl16-pretrain-lvd1689m and briaai/RMBG-2.0). "
+        "Accept their terms on HF and paste HF_TOKEN above (or store it in Colab Secrets) if downloads fail with 401/403."
+    )
+
+def _has_mod(mod_name: str) -> bool:
+    return importlib.util.find_spec(mod_name) is not None
+
+installed_ok = False
+if INSTALL_TRELLIS2:
+    t0 = time.time()
+    os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    os.environ["CUDA_HOME"] = "/usr/local/cuda"
+    os.environ["MAX_JOBS"] = "4"
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(0)
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+            print(f"Detected CUDA arch {major}.{minor} on {torch.cuda.get_device_name(0)}")
+    except Exception as exc:
+        print(f"Warning: could not detect CUDA arch ({exc}); defaulting TORCH_CUDA_ARCH_LIST=8.9")
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9"
+
+    print("\n=== Installing system build tools for TRELLIS.2 CUDA extensions ===")
+    subprocess.run(
+        "apt-get update -qq && apt-get install -y -qq ninja-build libopenexr-dev libgl1-mesa-dev >/dev/null",
+        shell=True,
+        check=False,
+    )
+
+    if not TRELLIS_REPO_DIR.exists():
+        print(f"\n=== Cloning {TRELLIS_REPO_URL} (--recursive) ===")
+        subprocess.run(
+            ["git", "clone", "--recursive", "--depth", "1", TRELLIS_REPO_URL, str(TRELLIS_REPO_DIR)],
+            check=True,
+        )
+    else:
+        print(f"\nTRELLIS.2 repository already present at {TRELLIS_REPO_DIR}")
+
+    print("\n=== Installing Python dependencies for TRELLIS.2 & rembg fallback ===")
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "-q",
+            "trimesh",
+            "xatlas",
+            "kornia",
+            "timm",
+            "easydict",
+            "imageio",
+            "opencv-python-headless",
+            "scipy",
+            "tqdm",
+            "rembg",
+            "onnxruntime-gpu",
+        ],
+        check=False,
+    )
+
+    setup_sh = TRELLIS_REPO_DIR / "setup.sh"
+    if not _has_mod("o_voxel"):
+        print("\n=== Compiling TRELLIS.2 CUDA extensions (o_voxel, cumesh, flexgemm, nvdiffrast, flash-attn) ===")
+        print("Note: first-time compilation on Colab typically takes 6-12 minutes.")
+        if setup_sh.exists():
+            cmd = (
+                f"cd {TRELLIS_REPO_DIR} && export PYTHONNOUSERSITE=1 && "
+                "bash ./setup.sh --basic --flash-attn --nvdiffrast --nvdiffrec --cumesh --o-voxel --flexgemm"
+            )
+            res = subprocess.run(cmd, shell=True, check=False)
+            if res.returncode != 0:
+                print(f"setup.sh exited with code {res.returncode}; attempting direct o_voxel build...")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--no-build-isolation",
+                        str(TRELLIS_REPO_DIR / "o-voxel"),
+                    ],
+                    check=False,
+                )
+        else:
+            print("Warning: setup.sh not found in TRELLIS.2 repo; check clone output above.")
+    else:
+        print("o_voxel already importable; skipping CUDA extension rebuild.")
+
+    if str(TRELLIS_REPO_DIR) not in sys.path:
+        sys.path.insert(0, str(TRELLIS_REPO_DIR))
+
+    installed_ok = _has_mod("o_voxel") and (TRELLIS_REPO_DIR / "trellis2").exists()
+    print(f"\nTRELLIS.2 install check: installed_ok={installed_ok} (elapsed {time.time() - t0:.1f}s)")
+
+if PRECACHE_TRELLIS2_WEIGHTS:
+    from huggingface_hub import snapshot_download
+
+    print(f"\n=== Pre-caching {TRELLIS_MODEL_ID} weights ===")
+    snapshot_download(repo_id=TRELLIS_MODEL_ID, token=token or None)
+    print(f"Pre-cached {TRELLIS_MODEL_ID}.")
+
+trellis_info = {
+    "installed": bool(installed_ok),
+    "repo_dir": str(TRELLIS_REPO_DIR),
+    "model_id": TRELLIS_MODEL_ID,
+    "hf_token": token,
+}
+Path("/content/trellis_info.json").write_text(json.dumps(trellis_info, indent=2), encoding="utf-8")
+print("Wrote /content/trellis_info.json (gpu_bridge.py loads this automatically on 3D Studio requests).")
+'''
+
     notebook = {
         "nbformat": 4,
         "nbformat_minor": 0,
@@ -1215,6 +1366,7 @@ print(bar)
             _code_cell(cell4_bridge),
             _code_cell(cell5_tunnel),
             _code_cell(cell6_harness),
+            _code_cell(cell7_trellis),
         ],
     }
     return notebook
@@ -1295,6 +1447,11 @@ def validate_notebook(nb: dict) -> None:
         "18000",
         "18100",
         "QWEN_HARNESS_ACCESS_TOKEN",
+        "microsoft/TRELLIS.2-4B",
+        "o_voxel",
+        "/v1/3d/jobs",
+        "IsolatedTrellisWorker",
+        "trellis_info.json",
     ]
     missing = [m for m in required_markers if m not in combined]
     if missing:

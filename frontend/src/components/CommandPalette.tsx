@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookMarked,
+  Box,
   Clock,
   Cpu,
   FileCode,
@@ -90,6 +91,7 @@ export function CommandPalette({
       { id: 'act-grade', label: 'Toggle studio grade (evening / light)', hint: 'Theme', group: 'Action', icon: Cpu, run: onToggleGrade },
       { id: 'mode-harness', label: 'Go to Agent harness', hint: 'Mode', group: 'Mode', icon: MessageSquare, run: () => onSwitchMode('harness') },
       { id: 'mode-studio', label: 'Go to Image studio', hint: 'Mode', group: 'Mode', icon: ImageIcon, run: () => onSwitchMode('studio') },
+      { id: 'mode-studio3d', label: 'Go to 3D studio (Image to 3D)', hint: 'Mode', group: 'Mode', icon: Box, run: () => onSwitchMode('studio3d') },
       { id: 'mode-memory', label: 'Go to Memory vault', hint: 'Mode', group: 'Mode', icon: BookMarked, run: () => onSwitchMode('memory') },
       { id: 'mode-mcp', label: 'Go to MCP, tools & skills', hint: 'Mode', group: 'Mode', icon: Wrench, run: () => onSwitchMode('mcp') },
       { id: 'mode-automations', label: 'Go to Automations', hint: 'Mode', group: 'Mode', icon: Clock, run: () => onSwitchMode('automations') },

@@ -96,6 +96,13 @@ IMAGE_SUBFOLDER_FP8 = "qwen-image-2.1-step90000-FP8-torchao"
 IMAGE_SUBFOLDER_NF4 = "qwen-image-2.1-step90000-NF4-bnb"
 IMAGE_SUBFOLDER_BF16 = "qwen-image-2.1-step90000-BF16"
 
+TRELLIS_MODEL_ID = "trellis2-4b"
+TRELLIS_REPO_ID = "microsoft/TRELLIS.2-4B"
+TRELLIS_LOCAL_REPO_DIR = "/content/TRELLIS.2"
+TRELLIS_T4_OOM_CLEAN_MESSAGE = (
+    "GPU out of memory on T4 — try 512^3 resolution or switch the Colab runtime to L4 (24 GB) / A100"
+)
+
 
 def _read_json_file(path: str | Path) -> dict[str, Any]:
     p = Path(path)
@@ -183,6 +190,47 @@ def select_image_subfolder(vram_total_mb: int, variant: str = "auto") -> str:
 def should_quantize_text_encoder(vram_total_mb: int) -> bool:
     """Quantize Qwen3-VL-8B text encoder to 4-bit NF4 on all GPUs < 38 GB (L4 & T4)."""
     return vram_total_mb <= 0 or vram_total_mb < LOW_VRAM_QUANTIZE_TE_THRESHOLD_MB
+
+
+def should_enable_trellis_low_vram(vram_total_mb: int) -> bool:
+    """Enable TRELLIS.2 low_vram CPU offloading on GPUs < 38 GB (L4 24 GB & T4 15 GB)."""
+    return vram_total_mb <= 0 or vram_total_mb < LOW_VRAM_QUANTIZE_TE_THRESHOLD_MB
+
+
+def select_trellis_pipeline_type(
+    requested: str | None,
+    vram_total_mb: int,
+) -> tuple[str, str | None]:
+    """Resolve and VRAM-clamp TRELLIS.2 pipeline_type ('512' | '1024_cascade' | '1536_cascade')."""
+    raw = (requested or "auto").strip().lower()
+    mapping = {
+        "auto": "auto",
+        "512": "512",
+        "1024": "1024_cascade",
+        "1024_cascade": "1024_cascade",
+        "1536": "1536_cascade",
+        "1536_cascade": "1536_cascade",
+    }
+    target = mapping.get(raw, "auto")
+
+    if target == "auto":
+        if vram_total_mb <= 0 or vram_total_mb >= 21000:
+            return "1024_cascade", None
+        return "512", "T4 low-VRAM mode: defaulted TRELLIS.2 resolution to 512."
+
+    if is_t4_low_vram(vram_total_mb) and target != "512":
+        return (
+            "512",
+            f"T4 low-VRAM mode: clamped TRELLIS.2 resolution from {target} to 512 to avoid CUDA OOM.",
+        )
+
+    if 18000 <= vram_total_mb < LOW_VRAM_QUANTIZE_TE_THRESHOLD_MB and target == "1536_cascade":
+        return (
+            "1536_cascade",
+            "L4 24 GB VRAM: running 1536_cascade with low_vram offloading enabled.",
+        )
+
+    return target, None
 
 
 def _is_bnb_quantized(module: Any) -> bool:
@@ -318,6 +366,11 @@ class BridgeConfig:
     image_worker_log_path: str = ""
     image_worker_load_timeout_s: float = 420.0
     image_worker_infer_timeout_s: float = 600.0
+    trellis_repo_id: str = TRELLIS_REPO_ID
+    trellis_code_dir: str = TRELLIS_LOCAL_REPO_DIR
+    trellis_worker_log_path: str = ""
+    trellis_worker_load_timeout_s: float = 600.0
+    trellis_worker_infer_timeout_s: float = 900.0
     both_mode_min_vram_mb: int = DEFAULT_BOTH_MODE_MIN_VRAM_MB
     vram_total_mb_hint: int = 0
 
@@ -328,6 +381,7 @@ class BridgeConfig:
         model_info = _read_json_file(root / "model_info.json")
         server_info = _read_json_file(root / "server_info.json")
         image_info = _read_json_file(root / "image_info.json")
+        trellis_info = _read_json_file(root / "trellis_info.json")
         auth_info = _read_json_file(root / "bridge_auth.json")
 
         gpu = query_gpu_stats()
@@ -366,6 +420,11 @@ class BridgeConfig:
             if root.exists()
             else str(Path(tempfile.gettempdir()) / "image_worker.log")
         )
+        default_trellis_log = (
+            str(root / "trellis_worker.log")
+            if root.exists()
+            else str(Path(tempfile.gettempdir()) / "trellis_worker.log")
+        )
 
         model_name = (
             os.environ.get("LLAMA_MODEL_NAME")
@@ -403,6 +462,13 @@ class BridgeConfig:
             image_transformer_subfolder=subfolder,
             image_turbo_lora=os.environ.get("IMAGE_TURBO_LORA", IMAGE_TURBO_LORA),
             image_worker_log_path=os.environ.get("IMAGE_WORKER_LOG_PATH", default_img_log),
+            trellis_repo_id=os.environ.get("TRELLIS_REPO_ID")
+            or trellis_info.get("model_id")
+            or TRELLIS_REPO_ID,
+            trellis_code_dir=os.environ.get("TRELLIS_CODE_DIR")
+            or trellis_info.get("repo_dir")
+            or TRELLIS_LOCAL_REPO_DIR,
+            trellis_worker_log_path=os.environ.get("TRELLIS_WORKER_LOG_PATH", default_trellis_log),
             both_mode_min_vram_mb=int(
                 os.environ.get("BOTH_MODE_MIN_VRAM_MB", str(DEFAULT_BOTH_MODE_MIN_VRAM_MB))
             ),
@@ -1484,14 +1550,669 @@ def _run_image_worker(host: str, port: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Smart GPU Mode Coordinator & Async Image Job Queue
+# TRELLIS.2-4B Image-to-3D Engine & Isolated Worker
+# ---------------------------------------------------------------------------
+
+
+def _call_filtered_kwargs(fn: Any, **kwargs: Any) -> Any:
+    """Call fn passing only kwargs accepted by its signature (or all if **kwargs)."""
+    import inspect
+
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw:
+            return fn(**kwargs)
+        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        return fn(**filtered)
+    except (TypeError, ValueError):
+        return fn(**kwargs)
+
+
+class Trellis2Engine:
+    """Wraps microsoft/TRELLIS.2-4B Image-to-3D pipeline with PBR GLB export."""
+
+    def __init__(self, config: BridgeConfig) -> None:
+        self.config = config
+        self._pipe: Any | None = None
+        self._vram_total_mb: int = int(config.vram_total_mb_hint or 0)
+        self._low_vram: bool = should_enable_trellis_low_vram(self._vram_total_mb)
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._pipe is not None
+
+    @property
+    def model_label(self) -> str:
+        return self.config.trellis_repo_id or TRELLIS_REPO_ID
+
+    def _apply_hf_token(self) -> None:
+        token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+        if not token:
+            info = _read_json_file("/content/trellis_info.json")
+            token = str(info.get("hf_token") or "").strip()
+        if token:
+            os.environ["HF_TOKEN"] = token
+            os.environ["HUGGING_FACE_HUB_TOKEN"] = token
+
+    def load(
+        self,
+        vram_total_mb: int = 0,
+        stage_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        if self._pipe is not None:
+            return
+
+        if vram_total_mb > 0:
+            self._vram_total_mb = int(vram_total_mb)
+        self._low_vram = should_enable_trellis_low_vram(self._vram_total_mb)
+
+        os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        self._apply_hf_token()
+
+        code_dir = Path(self.config.trellis_code_dir or TRELLIS_LOCAL_REPO_DIR)
+        if code_dir.exists() and str(code_dir) not in sys.path:
+            sys.path.insert(0, str(code_dir))
+
+        if stage_cb:
+            stage_cb("loading_trellis2_model")
+
+        try:
+            from trellis2.pipelines import Trellis2ImageTo3DPipeline  # type: ignore
+            import o_voxel  # noqa: F401  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "microsoft/TRELLIS.2 is not installed on this Colab runtime. "
+                "Run Cell 7 in Qwen_Harness_Colab_GPU.ipynb to install TRELLIS.2-4B and its CUDA extensions."
+            ) from exc
+
+        logger.info(
+            "Loading %s (vram=%d MiB, low_vram=%s)...",
+            self.config.trellis_repo_id,
+            self._vram_total_mb,
+            self._low_vram,
+        )
+        try:
+            pipe = Trellis2ImageTo3DPipeline.from_pretrained(self.config.trellis_repo_id)
+        except Exception as exc:
+            msg = str(exc)
+            low = msg.lower()
+            if any(tok in low for tok in ("gated", "401", "403", "unauthorized", "dinov3", "rmbg")):
+                raise RuntimeError(
+                    "Access denied downloading a gated dependency for microsoft/TRELLIS.2-4B "
+                    "(facebook/dinov3-vitl16-pretrain-lvd1689m or briaai/RMBG-2.0). "
+                    "Accept the model terms on Hugging Face and paste your HF_TOKEN in Colab Cell 7."
+                ) from exc
+            raise
+
+        if self._low_vram and hasattr(pipe, "low_vram"):
+            pipe.low_vram = True
+
+        pipe.cuda()
+        self._pipe = pipe
+        logger.info("TRELLIS.2-4B pipeline ready.")
+
+    def unload(self) -> None:
+        if self._pipe is not None:
+            try:
+                del self._pipe
+            except Exception:
+                pass
+            self._pipe = None
+        _release_cuda_memory()
+
+    def generate(
+        self,
+        *,
+        image_b64: str,
+        pipeline_type: str | None = "auto",
+        seed: int | None = None,
+        texture_size: int = 2048,
+        decimation_target: int = 300000,
+        remesh: bool = True,
+        preprocess_image: bool = True,
+        ss_guidance_strength: float = 7.5,
+        ss_sampling_steps: int = 12,
+        slat_guidance_strength: float = 7.5,
+        slat_sampling_steps: int = 12,
+        stage_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        if self._pipe is None:
+            raise RuntimeError("TRELLIS.2-4B pipeline is not loaded.")
+
+        from PIL import Image
+        import o_voxel  # type: ignore
+
+        raw_b64 = str(image_b64 or "").strip()
+        if not raw_b64:
+            raise ValueError("image_b64 is required for Image-to-3D generation.")
+        if raw_b64.startswith("data:") and "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            img_bytes = base64.b64decode(raw_b64)
+            pil_img = Image.open(io.BytesIO(img_bytes))
+            if pil_img.mode not in ("RGB", "RGBA"):
+                pil_img = pil_img.convert("RGBA" if "A" in pil_img.mode else "RGB")
+        except Exception as exc:
+            raise ValueError(f"Invalid input image for 3D generation: {exc}") from exc
+
+        notes: list[str] = []
+        eff_pipeline_type, tier_note = select_trellis_pipeline_type(pipeline_type, self._vram_total_mb)
+        if tier_note:
+            notes.append(tier_note)
+
+        eff_tex_size = max(512, min(int(texture_size or 2048), 4096))
+        eff_decimation = max(10000, min(int(decimation_target or 300000), 1000000))
+        eff_seed = int(seed) if seed is not None else secrets.randbelow(2**31 - 1)
+        eff_preprocess = bool(preprocess_image)
+
+        t0 = time.time()
+        if stage_cb:
+            stage_cb("generating_3d_geometry")
+
+        def _invoke_run(img_obj: Any, do_preprocess: bool) -> Any:
+            return _call_filtered_kwargs(
+                self._pipe.run,
+                image=img_obj,
+                seed=eff_seed,
+                pipeline_type=eff_pipeline_type,
+                preprocess_image=do_preprocess,
+                sparse_structure_sampler_params={
+                    "steps": max(4, min(int(ss_sampling_steps or 12), 50)),
+                    "guidance_strength": float(ss_guidance_strength or 7.5),
+                },
+                shape_slat_sampler_params={
+                    "steps": max(4, min(int(slat_sampling_steps or 12), 50)),
+                    "guidance_strength": float(slat_guidance_strength or 7.5),
+                },
+                tex_slat_sampler_params={
+                    "steps": max(4, min(int(slat_sampling_steps or 12), 50)),
+                    "guidance_strength": float(slat_guidance_strength or 7.5),
+                },
+            )
+
+        try:
+            try:
+                outputs = _invoke_run(pil_img, eff_preprocess)
+            except Exception as exc:
+                low = str(exc).lower()
+                if eff_preprocess and any(tok in low for tok in ("rmbg", "gated", "401", "403")):
+                    logger.warning("RMBG-2.0 unavailable (%s); trying rembg fallback.", exc)
+                    try:
+                        from rembg import remove as rembg_remove  # type: ignore
+
+                        cleaned = rembg_remove(pil_img)
+                        notes.append("Used open-source rembg fallback because briaai/RMBG-2.0 was inaccessible.")
+                        outputs = _invoke_run(cleaned, False)
+                    except Exception as rembg_exc:
+                        raise RuntimeError(
+                            "Background removal failed (briaai/RMBG-2.0 is gated). "
+                            "Accept its terms on Hugging Face and set HF_TOKEN in Colab Cell 7, "
+                            "or disable 'Auto remove background' with a transparent PNG."
+                        ) from rembg_exc
+                else:
+                    raise
+
+            mesh = outputs[0] if isinstance(outputs, (list, tuple)) else outputs
+            if hasattr(mesh, "simplify"):
+                try:
+                    mesh.simplify(16777216)
+                except Exception:
+                    pass
+
+            if stage_cb:
+                stage_cb("baking_glb")
+
+            attr_layout = getattr(mesh, "layout", None) or getattr(self._pipe, "pbr_attr_layout", None)
+            glb = _call_filtered_kwargs(
+                o_voxel.postprocess.to_glb,
+                vertices=mesh.vertices,
+                faces=mesh.faces,
+                attr_volume=mesh.attrs,
+                coords=mesh.coords,
+                attr_layout=attr_layout,
+                voxel_size=getattr(mesh, "voxel_size", None),
+                aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+                decimation_target=eff_decimation,
+                texture_size=eff_tex_size,
+                remesh=bool(remesh),
+                remesh_band=1,
+                remesh_project=0,
+                verbose=False,
+            )
+
+            with tempfile.NamedTemporaryFile(suffix=".glb", delete=False) as tf:
+                tmp_path = Path(tf.name)
+            try:
+                try:
+                    glb.export(str(tmp_path), extension_webp=True)
+                except TypeError:
+                    glb.export(str(tmp_path))
+                glb_bytes = tmp_path.read_bytes()
+            finally:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+            vertices = int(len(getattr(glb, "vertices", []) or []))
+            faces = int(len(getattr(glb, "faces", []) or []))
+            elapsed_s = round(time.time() - t0, 2)
+        except Exception as exc:
+            low = str(exc).lower()
+            if "out of memory" in low and is_t4_low_vram(self._vram_total_mb):
+                _release_cuda_memory()
+                raise RuntimeError(TRELLIS_T4_OOM_CLEAN_MESSAGE) from exc
+            raise
+        finally:
+            _release_cuda_memory()
+
+        glb_b64 = base64.b64encode(glb_bytes).decode("ascii")
+        payload: dict[str, Any] = {
+            "created": int(time.time()),
+            "model": self.config.trellis_repo_id,
+            "data": [
+                {
+                    "glb_b64": glb_b64,
+                    "seed": eff_seed,
+                    "pipeline_type": eff_pipeline_type,
+                    "texture_size": eff_tex_size,
+                    "decimation_target": eff_decimation,
+                    "remesh": bool(remesh),
+                    "vertices": vertices,
+                    "faces": faces,
+                    "size_bytes": len(glb_bytes),
+                    "elapsed_s": elapsed_s,
+                }
+            ],
+        }
+        if notes:
+            payload["note"] = " ".join(notes)
+        return payload
+
+
+class IsolatedTrellisWorker:
+    """Runs Trellis2Engine inside a dedicated child Python subprocess.
+
+    Ensures 100% VRAM reclamation when switching back to LLM/Image and keeps
+    gpu_bridge.py online even if TRELLIS.2 CUDA extensions OOM or crash.
+    """
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        worker_cmd_factory: Callable[[int, str], list[str]] | None = None,
+    ) -> None:
+        self.config = config
+        self._worker_cmd_factory = worker_cmd_factory
+        self._proc: subprocess.Popen[Any] | None = None
+        self._port: int | None = None
+        self._secret: str = ""
+        self._ready: bool = False
+        self._last_stage: str = "idle"
+
+    @property
+    def is_loaded(self) -> bool:
+        if self._proc is None or self._proc.poll() is not None:
+            self._ready = False
+            return False
+        return self._ready
+
+    def is_process_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def is_installed(self) -> bool:
+        if self._worker_cmd_factory is not None:
+            return True
+        info = _read_json_file("/content/trellis_info.json")
+        if info.get("installed"):
+            return True
+        return Path(self.config.trellis_code_dir or TRELLIS_LOCAL_REPO_DIR).exists()
+
+    @property
+    def model_label(self) -> str:
+        return self.config.trellis_repo_id or TRELLIS_REPO_ID
+
+    def _tail_log(self, lines: int = 30) -> str:
+        log_path = Path(self.config.trellis_worker_log_path)
+        if not log_path.exists():
+            return ""
+        content = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(content[-lines:])
+
+    def _default_worker_cmd(self, port: int, _secret: str) -> list[str]:
+        return [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--trellis-worker",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+
+    def load(
+        self,
+        vram_total_mb: int = 0,
+        stage_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        if self.is_loaded:
+            return
+
+        self.unload()
+
+        # Re-read trellis_info.json dynamically in case Cell 7 ran after bridge startup.
+        info = _read_json_file("/content/trellis_info.json")
+        repo_id = str(info.get("model_id") or self.config.trellis_repo_id or TRELLIS_REPO_ID)
+        code_dir = str(info.get("repo_dir") or self.config.trellis_code_dir or TRELLIS_LOCAL_REPO_DIR)
+
+        port = pick_free_port(0)
+        worker_secret = secrets.token_urlsafe(24)
+        cmd = (
+            self._worker_cmd_factory(port, worker_secret)
+            if self._worker_cmd_factory is not None
+            else self._default_worker_cmd(port, worker_secret)
+        )
+
+        env = os.environ.copy()
+        env["TRELLIS_WORKER_SECRET"] = worker_secret
+        env["TRELLIS_REPO_ID"] = repo_id
+        env["TRELLIS_CODE_DIR"] = code_dir
+        env["TRELLIS_VRAM_TOTAL_MB"] = str(int(vram_total_mb))
+        env["PYTHONUNBUFFERED"] = "1"
+        env["OPENCV_IO_ENABLE_OPENEXR"] = "1"
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        if info.get("hf_token") and not env.get("HF_TOKEN"):
+            env["HF_TOKEN"] = str(info["hf_token"])
+
+        log_path = Path(self.config.trellis_worker_log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = open(log_path, "w", encoding="utf-8")
+        try:
+            popen_kwargs: dict[str, Any] = {
+                "stdout": log_fh,
+                "stderr": subprocess.STDOUT,
+                "env": env,
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+            logger.info("Spawning isolated TRELLIS.2 worker on 127.0.0.1:%d...", port)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        finally:
+            log_fh.close()
+
+        self._proc = proc
+        self._port = port
+        self._secret = worker_secret
+        self._ready = False
+        self._last_stage = "starting_trellis_worker"
+        if stage_cb:
+            stage_cb("loading_trellis2_model")
+
+        deadline = time.time() + self.config.trellis_worker_load_timeout_s
+        headers = {"X-Worker-Secret": worker_secret}
+
+        while time.time() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                tail = self._tail_log(25)
+                self.unload()
+                hint = " (likely CUDA/RAM OOM kill)" if rc in (-9, 137) else ""
+                raise RuntimeError(
+                    f"Isolated TRELLIS.2 worker crashed during startup with exit code {rc}{hint}. "
+                    f"Log tail:\n{tail}"
+                )
+            try:
+                resp = httpx.get(
+                    f"http://127.0.0.1:{port}/health",
+                    headers=headers,
+                    timeout=3.0,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    stage = str(data.get("stage") or "loading_trellis2_model")
+                    self._last_stage = stage
+                    if stage_cb:
+                        stage_cb(stage)
+                    if data.get("ready"):
+                        self._ready = True
+                        logger.info("Isolated TRELLIS.2 worker ready on 127.0.0.1:%d", port)
+                        return
+                    if data.get("error"):
+                        err_msg = str(data["error"])
+                        self.unload()
+                        raise RuntimeError(err_msg)
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        tail = self._tail_log(25)
+        self.unload()
+        raise RuntimeError(
+            f"Timed out waiting for TRELLIS.2 worker after {self.config.trellis_worker_load_timeout_s:.0f}s. "
+            f"Log tail:\n{tail}"
+        )
+
+    def unload(self) -> None:
+        proc = self._proc
+        port = self._port
+        secret = self._secret
+        self._proc = None
+        self._port = None
+        self._secret = ""
+        self._ready = False
+        self._last_stage = "idle"
+
+        if proc is not None and proc.poll() is None:
+            logger.info("Terminating isolated TRELLIS.2 worker (pid=%s) to reclaim 100%% VRAM...", proc.pid)
+            if port is not None:
+                try:
+                    httpx.post(
+                        f"http://127.0.0.1:{port}/shutdown",
+                        headers={"X-Worker-Secret": secret},
+                        timeout=1.5,
+                    )
+                except Exception:
+                    pass
+            _kill_process_tree(proc, wait_s=5.0)
+            time.sleep(0.5)
+            _release_cuda_memory()
+        elif os.name != "nt" and self._worker_cmd_factory is None:
+            subprocess.run(
+                ["pkill", "-TERM", "-f", "gpu_bridge.py --trellis-worker"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+    def generate(self, **kwargs: Any) -> dict[str, Any]:
+        if not self.is_loaded or self._port is None:
+            raise RuntimeError("Isolated TRELLIS.2 worker is not running.")
+
+        url = f"http://127.0.0.1:{self._port}/generate"
+        headers = {
+            "Content-Type": "application/json",
+            "X-Worker-Secret": self._secret,
+        }
+        try:
+            resp = httpx.post(
+                url,
+                headers=headers,
+                json=kwargs,
+                timeout=httpx.Timeout(
+                    connect=10.0,
+                    read=self.config.trellis_worker_infer_timeout_s,
+                    write=60.0,
+                    pool=10.0,
+                ),
+            )
+        except httpx.HTTPError as exc:
+            rc = None
+            if self._proc is not None:
+                try:
+                    rc = self._proc.wait(timeout=0.5)
+                except Exception:
+                    rc = self._proc.poll()
+            tail = self._tail_log(25)
+            self.unload()
+            hint = " (likely CUDA/RAM OOM kill)" if rc in (-9, 137) else ""
+            raise RuntimeError(
+                f"Isolated TRELLIS.2 worker crashed during inference (exit_code={rc}{hint}): {exc}. "
+                f"Bridge remained online. Log tail:\n{tail}"
+            ) from exc
+
+        if resp.status_code >= 400:
+            detail = resp.text[:1000]
+            try:
+                body = resp.json()
+                detail = str(body.get("error") or body.get("detail") or detail)
+            except Exception:
+                pass
+            if resp.status_code == 400:
+                raise ValueError(detail)
+            if self._proc is not None and self._proc.poll() is not None:
+                self.unload()
+            elif "out of memory" in detail.lower() or "cuda" in detail.lower():
+                self.unload()
+            raise RuntimeError(detail)
+
+        return resp.json()
+
+
+def _run_trellis_worker(host: str, port: int) -> None:
+    """Entrypoint for the isolated child TRELLIS.2 worker subprocess."""
+    expected_secret = os.environ.get("TRELLIS_WORKER_SECRET", "")
+    vram_total_mb = int(os.environ.get("TRELLIS_VRAM_TOTAL_MB", "0"))
+    cfg = BridgeConfig(
+        api_key="trellis-worker-internal",
+        trellis_repo_id=os.environ.get("TRELLIS_REPO_ID", TRELLIS_REPO_ID),
+        trellis_code_dir=os.environ.get("TRELLIS_CODE_DIR", TRELLIS_LOCAL_REPO_DIR),
+        vram_total_mb_hint=vram_total_mb,
+    )
+
+    engine = Trellis2Engine(cfg)
+    state: dict[str, Any] = {
+        "ready": False,
+        "loading": True,
+        "stage": "starting_trellis_worker",
+        "error": None,
+    }
+    infer_lock = threading.Lock()
+
+    def _set_stage(stage: str) -> None:
+        state["stage"] = stage
+
+    def _loader_thread() -> None:
+        try:
+            engine.load(vram_total_mb=vram_total_mb, stage_cb=_set_stage)
+            state["ready"] = True
+            state["loading"] = False
+            state["stage"] = "ready"
+        except Exception as exc:
+            logger.exception("TRELLIS.2 worker failed loading model")
+            state["ready"] = False
+            state["loading"] = False
+            state["stage"] = "error"
+            state["error"] = f"{type(exc).__name__}: {exc}"
+
+    class _ReuseHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    class _WorkerHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _authorized(self) -> bool:
+            if not expected_secret:
+                return True
+            got = self.headers.get("X-Worker-Secret", "")
+            return hmac.compare_digest(got.encode("utf-8"), expected_secret.encode("utf-8"))
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if not self._authorized():
+                self._send_json(403, {"error": "Forbidden"})
+                return
+            if self.path == "/health":
+                self._send_json(200, dict(state))
+                return
+            self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self) -> None:
+            if not self._authorized():
+                self._send_json(403, {"error": "Forbidden"})
+                return
+            if self.path == "/shutdown":
+                self._send_json(200, {"ok": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            if self.path != "/generate":
+                self._send_json(404, {"error": "Not found"})
+                return
+            if not state["ready"]:
+                self._send_json(
+                    503,
+                    {"error": state["error"] or "TRELLIS.2 worker is not ready yet."},
+                )
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                req = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            try:
+                with infer_lock:
+                    result = engine.generate(**req, stage_cb=_set_stage)
+                state["stage"] = "ready"
+                self._send_json(200, result)
+            except ValueError as exc:
+                state["stage"] = "ready"
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                logger.exception("TRELLIS.2 generation error")
+                state["stage"] = "ready"
+                err_text = (
+                    str(exc)
+                    if str(exc) == TRELLIS_T4_OOM_CLEAN_MESSAGE
+                    else f"{type(exc).__name__}: {exc}"
+                )
+                self._send_json(500, {"error": err_text})
+
+    server = _ReuseHTTPServer((host, port), _WorkerHandler)
+    threading.Thread(target=_loader_thread, daemon=True).start()
+    logger.info("TRELLIS.2 worker listening on http://%s:%d", host, port)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        engine.unload()
+
+
+# ---------------------------------------------------------------------------
+# Smart GPU Mode Coordinator & Async Image/3D Job Queue
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class ImageJobRecord:
     job_id: str
-    kind: Literal["generate", "edit"]
+    kind: Literal["generate", "edit", "image_to_3d"]
     status: Literal["queued", "running", "done", "error"] = "queued"
     stage: str = "queued"
     created_at: float = field(default_factory=time.time)
@@ -1523,12 +2244,15 @@ class GPUCoordinator:
         config: BridgeConfig,
         llama: LlamaServerManager | None = None,
         image_engine: Any | None = None,
+        trellis_engine: Any | None = None,
     ) -> None:
         self.config = config
         self.llama = llama or LlamaServerManager(config)
         self.image_engine = image_engine or IsolatedImageWorker(config)
+        self.trellis_engine = trellis_engine or IsolatedTrellisWorker(config)
         self._mode_lock = threading.Lock()
         self._image_lock = threading.Lock()
+        self._trellis_lock = threading.Lock()
         self._jobs_lock = threading.Lock()
         self._last_note: str | None = None
         self._jobs: dict[str, ImageJobRecord] = {}
@@ -1539,13 +2263,27 @@ class GPUCoordinator:
             and bool(self.image_engine.is_process_alive())
         )
 
+    def _is_trellis_active(self) -> bool:
+        return bool(self.trellis_engine.is_loaded) or (
+            hasattr(self.trellis_engine, "is_process_alive")
+            and bool(self.trellis_engine.is_process_alive())
+        )
+
     def _get_status_sync(self) -> dict[str, Any]:
         gpu = query_gpu_stats()
         llm_ready = self.llama.is_healthy_sync(timeout=1.5)
         image_ready = bool(self.image_engine.is_loaded)
+        trellis_ready = bool(self.trellis_engine.is_loaded)
+        trellis_installed = (
+            bool(self.trellis_engine.is_installed())
+            if hasattr(self.trellis_engine, "is_installed")
+            else False
+        )
 
         if llm_ready and image_ready:
             active_mode = "both"
+        elif trellis_ready:
+            active_mode = "3d"
         elif llm_ready:
             active_mode = "llm"
         elif image_ready:
@@ -1572,8 +2310,11 @@ class GPUCoordinator:
             "llm_model": self.config.llama_model_name,
             "llm_ctx_size": int(llm_ctx_size),
             "image_model": self.image_engine.model_label,
+            "model_3d": self.trellis_engine.model_label,
             "llm_ready": llm_ready,
             "image_ready": image_ready,
+            "trellis_ready": trellis_ready,
+            "trellis_installed": trellis_installed,
         }
 
     async def get_status(self) -> dict[str, Any]:
@@ -1590,9 +2331,19 @@ class GPUCoordinator:
             # Support custom test doubles with signature load(vram_total_mb).
             self.image_engine.load(vram_total)
 
+    def _call_trellis_load(
+        self,
+        vram_total: int,
+        stage_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        try:
+            self.trellis_engine.load(vram_total, stage_cb=stage_cb)
+        except TypeError:
+            self.trellis_engine.load(vram_total)
+
     def _set_mode_sync(
         self,
-        mode: Literal["llm", "image", "both", "idle"],
+        mode: Literal["llm", "image", "3d", "both", "idle"],
         stage_cb: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         with self._mode_lock:
@@ -1601,15 +2352,22 @@ class GPUCoordinator:
             can_hold_both = vram_total >= self.config.both_mode_min_vram_mb
             note: str | None = None
             image_active = self._is_image_active()
+            trellis_active = self._is_trellis_active()
 
             if mode == "idle":
                 if image_active:
                     self.image_engine.unload()
+                if trellis_active:
+                    self.trellis_engine.unload()
                 if self.llama.is_healthy_sync(timeout=1.5) or self.llama.is_process_alive():
                     self.llama.stop()
                 _release_cuda_memory()
 
             elif mode == "llm":
+                if trellis_active:
+                    if stage_cb:
+                        stage_cb("unloading_trellis2_model")
+                    self.trellis_engine.unload()
                 if not can_hold_both and image_active:
                     if stage_cb:
                         stage_cb("unloading_image_model")
@@ -1620,6 +2378,10 @@ class GPUCoordinator:
                     self.llama.start()
 
             elif mode == "image":
+                if trellis_active:
+                    if stage_cb:
+                        stage_cb("unloading_trellis2_model")
+                    self.trellis_engine.unload()
                 if not can_hold_both and (
                     self.llama.is_healthy_sync(timeout=1.5)
                     or self.llama.is_process_alive()
@@ -1632,7 +2394,23 @@ class GPUCoordinator:
                         stage_cb("loading_image_model")
                     self._call_image_load(vram_total, stage_cb)
 
+            elif mode == "3d":
+                if image_active:
+                    if stage_cb:
+                        stage_cb("unloading_image_model")
+                    self.image_engine.unload()
+                if self.llama.is_healthy_sync(timeout=1.5) or self.llama.is_process_alive():
+                    if stage_cb:
+                        stage_cb("stopping_llm")
+                    self.llama.stop()
+                if not self.trellis_engine.is_loaded:
+                    if stage_cb:
+                        stage_cb("loading_trellis2_model")
+                    self._call_trellis_load(vram_total, stage_cb)
+
             elif mode == "both":
+                if trellis_active:
+                    self.trellis_engine.unload()
                 if can_hold_both:
                     if not self.llama.is_healthy_sync(timeout=1.5):
                         self.llama.start()
@@ -1641,7 +2419,7 @@ class GPUCoordinator:
                 else:
                     note = (
                         f"Detected {vram_total} MiB VRAM (< {self.config.both_mode_min_vram_mb} MiB); "
-                        "automatic on-demand VRAM swap is enabled between LLM and Image modes."
+                        "automatic on-demand VRAM swap is enabled between LLM, Image, and 3D modes."
                     )
                     if not self.llama.is_healthy_sync(timeout=1.5) and not self.image_engine.is_loaded:
                         self.llama.start()
@@ -1654,7 +2432,7 @@ class GPUCoordinator:
 
     async def set_mode(
         self,
-        mode: Literal["llm", "image", "both", "idle"],
+        mode: Literal["llm", "image", "3d", "both", "idle"],
         stage_cb: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(self._set_mode_sync, mode, stage_cb)
@@ -1752,6 +2530,70 @@ class GPUCoordinator:
         ).start()
         return rec
 
+    def _run_3d_job_sync(
+        self,
+        *,
+        stage_cb: Callable[[str], None] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        with self._trellis_lock:
+            if not self.trellis_engine.is_loaded:
+                self._set_mode_sync("3d", stage_cb=stage_cb)
+            if stage_cb:
+                stage_cb("generating_3d_geometry")
+            return self.trellis_engine.generate(**kwargs)
+
+    async def run_3d_job(
+        self,
+        *,
+        stage_cb: Callable[[str], None] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            lambda: self._run_3d_job_sync(stage_cb=stage_cb, **kwargs)
+        )
+
+    def submit_3d_job(self, *, params: dict[str, Any]) -> ImageJobRecord:
+        self._prune_old_jobs()
+        job_id = secrets.token_hex(12)
+        rec = ImageJobRecord(job_id=job_id, kind="image_to_3d", status="queued", stage="queued")
+        with self._jobs_lock:
+            self._jobs[job_id] = rec
+
+        def _update_stage(stage: str) -> None:
+            with self._jobs_lock:
+                rec.stage = stage
+                rec.updated_at = time.time()
+
+        def _worker_thread() -> None:
+            with self._jobs_lock:
+                rec.status = "running"
+                rec.stage = "preparing"
+                rec.updated_at = time.time()
+            try:
+                result = self._run_3d_job_sync(stage_cb=_update_stage, **params)
+                with self._jobs_lock:
+                    rec.status = "done"
+                    rec.stage = "done"
+                    rec.result = result
+                    rec.error = None
+                    rec.updated_at = time.time()
+            except Exception as exc:
+                logger.exception("Async 3D job %s failed", job_id)
+                with self._jobs_lock:
+                    rec.status = "error"
+                    rec.stage = "error"
+                    rec.result = None
+                    rec.error = str(exc)
+                    rec.updated_at = time.time()
+
+        threading.Thread(
+            target=_worker_thread,
+            name=f"3d-job-{job_id[:8]}",
+            daemon=True,
+        ).start()
+        return rec
+
     def get_job(self, job_id: str) -> ImageJobRecord | None:
         with self._jobs_lock:
             return self._jobs.get(job_id)
@@ -1763,7 +2605,21 @@ class GPUCoordinator:
 
 
 class ModeSwitchRequest(BaseModel):
-    mode: Literal["llm", "image", "both", "idle"]
+    mode: Literal["llm", "image", "3d", "both", "idle"]
+
+
+class TrellisJobCreateRequest(BaseModel):
+    image_b64: str = Field(..., min_length=1)
+    pipeline_type: str | None = "auto"
+    seed: int | None = None
+    texture_size: int = 2048
+    decimation_target: int = 300000
+    remesh: bool = True
+    preprocess_image: bool = True
+    ss_guidance_strength: float = 7.5
+    ss_sampling_steps: int = 12
+    slat_guidance_strength: float = 7.5
+    slat_sampling_steps: int = 12
 
 
 class ImageGenerationRequest(BaseModel):
@@ -1882,6 +2738,15 @@ def create_app(
                 "capabilities": ["text-to-image", "image-to-image", "turbo-4step", "async-jobs"],
                 "quant": cfg.image_transformer_subfolder,
                 "ready": status["image_ready"],
+            },
+            {
+                "id": TRELLIS_MODEL_ID,
+                "object": "model",
+                "created": now,
+                "owned_by": "microsoft",
+                "capabilities": ["image-to-3d", "pbr-glb", "async-jobs"],
+                "quant": cfg.trellis_repo_id,
+                "ready": status.get("trellis_ready", False),
             },
         ]
         return {"object": "list", "data": models}
@@ -2037,6 +2902,40 @@ def create_app(
             logger.exception("Image edit failed")
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.post(
+        "/v1/3d/jobs",
+        status_code=202,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_3d_job(req: TrellisJobCreateRequest) -> JSONResponse:
+        params = req.model_dump()
+        rec = coord.submit_3d_job(params=params)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": rec.job_id,
+                "status": rec.status,
+                "stage": rec.stage,
+            },
+        )
+
+    @app.get("/v1/3d/jobs/{job_id}", dependencies=[Depends(require_bearer_auth)])
+    async def get_3d_job(job_id: str) -> dict[str, Any]:
+        rec = coord.get_job(job_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"3D job not found: {job_id}")
+        return rec.to_dict()
+
+    @app.post("/v1/3d/generations", dependencies=[Depends(require_bearer_auth)])
+    async def generate_3d_sync(req: TrellisJobCreateRequest) -> dict[str, Any]:
+        try:
+            return await coord.run_3d_job(**req.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("3D generation failed")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     return app
 
 
@@ -2047,12 +2946,23 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Run as isolated child image-generation worker subprocess.",
     )
+    parser.add_argument(
+        "--trellis-worker",
+        action="store_true",
+        help="Run as isolated child TRELLIS.2 Image-to-3D worker subprocess.",
+    )
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
 
     if args.image_worker:
         _run_image_worker(
+            host=args.host or "127.0.0.1",
+            port=int(args.port or pick_free_port(0)),
+        )
+        return
+    if args.trellis_worker:
+        _run_trellis_worker(
             host=args.host or "127.0.0.1",
             port=int(args.port or pick_free_port(0)),
         )

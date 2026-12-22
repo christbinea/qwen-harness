@@ -127,7 +127,7 @@ export function ComputeView({
     }
   };
 
-  const handleModeSwitch = async (mode: 'llm' | 'image' | 'both') => {
+  const handleModeSwitch = async (mode: 'llm' | 'image' | '3d' | 'both') => {
     setSwitchingMode(mode);
     setFeedback(null);
     try {
@@ -400,7 +400,7 @@ export function ComputeView({
                 </div>
 
                 {/* Model Readiness Ledger */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                   <div
                     className="p-3 space-y-1"
                     style={{
@@ -449,6 +449,32 @@ export function ComputeView({
                       {gpuStatus?.image_model || 'Qwen-Image-2.1-Uncensored-Omni'}
                     </div>
                   </div>
+
+                  <div
+                    className="p-3 space-y-1"
+                    style={{
+                      backgroundColor: 'var(--bg)',
+                      border: '1px solid var(--line)',
+                      borderRadius: 'var(--r-sm)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between text-[12.5px]">
+                      <span style={{ color: 'var(--muted)' }}>3D model</span>
+                      <span
+                        className="font-mono-code text-[12px]"
+                        style={{ color: gpuStatus?.trellis_ready ? 'var(--status-ok)' : 'var(--muted)' }}
+                      >
+                        {gpuStatus?.trellis_ready
+                          ? 'Loaded'
+                          : gpuStatus?.trellis_installed
+                            ? 'Standby'
+                            : 'Cell 7'}
+                      </span>
+                    </div>
+                    <div className="font-mono-code text-[13px] truncate" style={{ color: 'var(--ink)' }}>
+                      {gpuStatus?.model_3d || 'microsoft/TRELLIS.2-4B'}
+                    </div>
+                  </div>
                 </div>
 
                 {/* Manual Mode Switcher */}
@@ -464,6 +490,7 @@ export function ComputeView({
                       [
                         { id: 'llm', label: 'LLM' },
                         { id: 'image', label: 'Image' },
+                        { id: '3d', label: '3D' },
                         { id: 'both', label: 'Both (48GB+)' },
                       ] as const
                     ).map((m) => {

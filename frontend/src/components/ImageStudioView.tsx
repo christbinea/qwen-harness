@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
 import {
+  Box,
   Dices,
   Download,
   Image as ImageIcon,
@@ -25,6 +26,7 @@ interface ImageStudioViewProps {
   onImageCreated: (img: GeneratedImageItem) => void;
   onRefreshGallery: () => void;
   onAttachToHarness: (att: MessageAttachment) => void;
+  onSendTo3D?: (src: { path: string; url: string }) => void;
   onOpenCompute: () => void;
 }
 
@@ -46,6 +48,7 @@ export function ImageStudioView({
   onImageCreated,
   onRefreshGallery,
   onAttachToHarness,
+  onSendTo3D,
   onOpenCompute,
 }: ImageStudioViewProps) {
   const [studioMode, setStudioMode] = useState<'generate' | 'edit'>('generate');
@@ -842,6 +845,16 @@ export function ImageStudioView({
                     <Pencil size={13} />
                     Re-edit
                   </button>
+                  {onSendTo3D && (
+                    <button
+                      type="button"
+                      className="btn-secondary !py-1.5 !px-2.5 !text-[12.5px]"
+                      onClick={() => onSendTo3D({ path: selectedImage.path, url: selectedImage.url })}
+                    >
+                      <Box size={13} />
+                      To 3D
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-secondary !py-1.5 !px-2.5 !text-[12.5px]"

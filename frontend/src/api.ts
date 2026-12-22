@@ -7,6 +7,7 @@ import type {
   ChatMessage,
   ChatStreamOptions,
   FileTreeNode,
+  Generated3DModelItem,
   GeneratedImageItem,
   GitSummary,
   GpuStatus,
@@ -14,6 +15,8 @@ import type {
   HarnessConfig,
   McpServerItem,
   MemoryItem,
+  Model3DGenerateOptions,
+  Model3DJobRecord,
   PersonaPreset,
   SessionDetail,
   SessionPlan,
@@ -237,7 +240,7 @@ export async function getGpuStatus(): Promise<GpuStatus> {
   }
 }
 
-export function setGpuMode(mode: 'llm' | 'image' | 'both'): Promise<GpuStatus> {
+export function setGpuMode(mode: 'llm' | 'image' | '3d' | 'both' | 'idle'): Promise<GpuStatus> {
   return requestJson<GpuStatus>('/api/gpu/mode', {
     method: 'POST',
     body: JSON.stringify({ mode }),
@@ -1225,4 +1228,110 @@ export function enhanceImagePrompt(prompt: string, mode = 'generate'): Promise<{
     method: 'POST',
     body: JSON.stringify({ prompt, mode }),
   });
+}
+
+// ------------------------------------------------------------------
+// 3D Studio (microsoft/TRELLIS.2-4B)
+// ------------------------------------------------------------------
+
+function normalize3DModel(raw: Record<string, unknown>): Generated3DModelItem {
+  const relPath = String(raw.path ?? '');
+  const srcPath = typeof raw.source_path === 'string' && raw.source_path ? raw.source_path : null;
+  return {
+    id: String(raw.id ?? ''),
+    filename: String(raw.filename ?? relPath.split('/').pop() ?? 'model.glb'),
+    path: relPath,
+    url: resolveMediaUrl(String(raw.url ?? (relPath ? getRawFileUrl(relPath) : ''))),
+    source_path: srcPath,
+    source_url: raw.source_url
+      ? resolveMediaUrl(String(raw.source_url))
+      : srcPath
+        ? resolveMediaUrl(getRawFileUrl(srcPath))
+        : null,
+    model: String(raw.model ?? 'microsoft/TRELLIS.2-4B'),
+    pipeline_type: String(raw.pipeline_type ?? '1024_cascade'),
+    texture_size: Number(raw.texture_size ?? 2048),
+    decimation_target: Number(raw.decimation_target ?? 300000),
+    remesh: raw.remesh !== undefined ? Boolean(raw.remesh) : true,
+    seed: typeof raw.seed === 'number' ? raw.seed : null,
+    vertices: Number(raw.vertices ?? 0),
+    faces: Number(raw.faces ?? 0),
+    size_bytes: Number(raw.size_bytes ?? 0),
+    elapsed_s: typeof raw.elapsed_s === 'number' ? raw.elapsed_s : null,
+    note: typeof raw.note === 'string' ? raw.note : null,
+    created_at: String(raw.created_at ?? ''),
+  };
+}
+
+export async function list3DModels(): Promise<Generated3DModelItem[]> {
+  const data = await requestJson<{ models?: Record<string, unknown>[] }>('/api/3d/models');
+  return (data.models ?? []).map(normalize3DModel);
+}
+
+export async function submit3DJob(opts: Model3DGenerateOptions): Promise<{ job_id: string; status: string; stage: string }> {
+  if (opts.file) {
+    const form = new FormData();
+    form.append('file', opts.file);
+    form.append('pipeline_type', opts.pipeline_type ?? '1024_cascade');
+    form.append('texture_size', String(opts.texture_size ?? 2048));
+    form.append('decimation_target', String(opts.decimation_target ?? 300000));
+    form.append('remesh', opts.remesh === false ? 'false' : 'true');
+    form.append('preprocess_image', opts.preprocess_image === false ? 'false' : 'true');
+    if (opts.seed !== undefined && opts.seed !== null) form.append('seed', String(opts.seed));
+    if (opts.ss_guidance_strength !== undefined) form.append('ss_guidance_strength', String(opts.ss_guidance_strength));
+    if (opts.ss_sampling_steps !== undefined) form.append('ss_sampling_steps', String(opts.ss_sampling_steps));
+    if (opts.slat_guidance_strength !== undefined) form.append('slat_guidance_strength', String(opts.slat_guidance_strength));
+    if (opts.slat_sampling_steps !== undefined) form.append('slat_sampling_steps', String(opts.slat_sampling_steps));
+    return requestJson('/api/3d/jobs', { method: 'POST', body: form });
+  }
+  return requestJson('/api/3d/jobs', {
+    method: 'POST',
+    body: JSON.stringify({
+      image_path: opts.image_path,
+      pipeline_type: opts.pipeline_type ?? '1024_cascade',
+      texture_size: opts.texture_size ?? 2048,
+      decimation_target: opts.decimation_target ?? 300000,
+      remesh: opts.remesh !== false,
+      preprocess_image: opts.preprocess_image !== false,
+      seed: opts.seed ?? null,
+      ss_guidance_strength: opts.ss_guidance_strength ?? 7.5,
+      ss_sampling_steps: opts.ss_sampling_steps ?? 12,
+      slat_guidance_strength: opts.slat_guidance_strength ?? 7.5,
+      slat_sampling_steps: opts.slat_sampling_steps ?? 12,
+    }),
+  });
+}
+
+export async function get3DJob(jobId: string): Promise<Model3DJobRecord> {
+  const data = await requestJson<{
+    job_id: string;
+    status: string;
+    stage: string;
+    elapsed_s?: number;
+    model?: Record<string, unknown> | null;
+    error?: string | null;
+  }>(`/api/3d/jobs/${encodeURIComponent(jobId)}`);
+  return {
+    job_id: data.job_id,
+    status: data.status,
+    stage: data.stage,
+    elapsed_s: data.elapsed_s,
+    model: data.model ? normalize3DModel(data.model) : null,
+    error: data.error ?? null,
+  };
+}
+
+export function delete3DModel(modelId: string): Promise<{ ok: boolean }> {
+  return requestJson(`/api/3d/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' });
+}
+
+export async function fetchBinaryArrayBuffer(url: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+  const res = await fetch(resolveMediaUrl(url), {
+    headers: { ...getAuthHeaders() },
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch binary asset (HTTP ${res.status})`);
+  }
+  return res.arrayBuffer();
 }

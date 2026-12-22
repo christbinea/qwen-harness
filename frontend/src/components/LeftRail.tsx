@@ -1,6 +1,7 @@
 import { useRef, useState, type DragEvent } from 'react';
 import {
   BookMarked,
+  Box,
   Check,
   ChevronDown,
   ChevronRight,
@@ -71,6 +72,7 @@ interface LeftRailProps {
 const NAV_ITEMS: Array<{ id: WorkbenchMode; label: string; icon: typeof MessageSquare }> = [
   { id: 'harness', label: 'Harness', icon: MessageSquare },
   { id: 'studio', label: 'Image studio', icon: ImageIcon },
+  { id: 'studio3d', label: '3D studio', icon: Box },
   { id: 'memory', label: 'Memory', icon: BookMarked },
   { id: 'mcp', label: 'MCP & tools', icon: Wrench },
   { id: 'automations', label: 'Automations', icon: Clock },
@@ -375,7 +377,7 @@ export function LeftRail({
   const visibleTree = fileTree.filter((n) => n.name !== '.harness');
 
   const visibleNavItems = isSimple
-    ? NAV_ITEMS.filter((it) => it.id === 'harness' || it.id === 'studio' || it.id === 'memory' || it.id === 'compute')
+    ? NAV_ITEMS.filter((it) => it.id === 'harness' || it.id === 'studio' || it.id === 'studio3d' || it.id === 'memory' || it.id === 'compute')
     : NAV_ITEMS;
 
   return (

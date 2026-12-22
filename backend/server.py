@@ -399,6 +399,8 @@ def create_app(
     app.state.hook_manager = hook_manager
     app.state.orchestrator = orchestrator
     app.state.automation_scheduler = automation_scheduler
+    models3d_jobs: dict[str, dict[str, Any]] = {}
+    app.state.models3d_jobs = models3d_jobs
 
     # ------------------------------------------------------------------
     # Health & Config
@@ -721,6 +723,243 @@ def create_app(
             raise HTTPException(status_code=exc.status_code or 503, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Image edit failed: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # 3D Studio (microsoft/TRELLIS.2-4B Image-to-3D)
+    # ------------------------------------------------------------------
+
+    async def _parse_3d_request(request: Request) -> tuple[dict[str, Any], bytes | None]:
+        content_type = request.headers.get("content-type", "").lower()
+        image_b64 = ""
+        source_bytes: bytes | None = None
+        source_path: str | None = None
+        pipeline_type = "auto"
+        texture_size = 2048
+        decimation_target = 300000
+        remesh = True
+        preprocess_image = True
+        seed: int | None = None
+        ss_guidance_strength = 7.5
+        ss_sampling_steps = 12
+        slat_guidance_strength = 7.5
+        slat_sampling_steps = 12
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            if form.get("image_path"):
+                source_path = str(form.get("image_path")).strip()
+            if form.get("pipeline_type"):
+                pipeline_type = str(form.get("pipeline_type")).strip()
+            if form.get("texture_size"):
+                texture_size = int(str(form.get("texture_size")))
+            if form.get("decimation_target"):
+                decimation_target = int(str(form.get("decimation_target")))
+            if form.get("remesh") is not None:
+                remesh = str(form.get("remesh")).lower() in ("1", "true", "yes", "on")
+            if form.get("preprocess_image") is not None:
+                preprocess_image = str(form.get("preprocess_image")).lower() in ("1", "true", "yes", "on")
+            if form.get("seed") not in (None, ""):
+                seed = int(str(form.get("seed")))
+            if form.get("ss_guidance_strength"):
+                ss_guidance_strength = float(str(form.get("ss_guidance_strength")))
+            if form.get("ss_sampling_steps"):
+                ss_sampling_steps = int(str(form.get("ss_sampling_steps")))
+            if form.get("slat_guidance_strength"):
+                slat_guidance_strength = float(str(form.get("slat_guidance_strength")))
+            if form.get("slat_sampling_steps"):
+                slat_sampling_steps = int(str(form.get("slat_sampling_steps")))
+
+            upload = form.get("file") or form.get("image")
+            if upload is not None and hasattr(upload, "read"):
+                raw_bytes = await upload.read()
+                source_bytes = raw_bytes
+                image_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            elif form.get("image_b64"):
+                image_b64 = str(form.get("image_b64"))
+        else:
+            try:
+                body = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+            source_path = str(body.get("image_path")).strip() if body.get("image_path") else None
+            image_b64 = str(body.get("image_b64") or "")
+            pipeline_type = str(body.get("pipeline_type") or "auto").strip()
+            texture_size = int(body.get("texture_size", 2048))
+            decimation_target = int(body.get("decimation_target", 300000))
+            remesh = bool(body.get("remesh", True))
+            preprocess_image = bool(body.get("preprocess_image", True))
+            if body.get("seed") not in (None, ""):
+                seed = int(body["seed"])
+            ss_guidance_strength = float(body.get("ss_guidance_strength", 7.5))
+            ss_sampling_steps = int(body.get("ss_sampling_steps", 12))
+            slat_guidance_strength = float(body.get("slat_guidance_strength", 7.5))
+            slat_sampling_steps = int(body.get("slat_sampling_steps", 12))
+
+        if not image_b64 and source_path:
+            try:
+                raw_bytes, _, _ = workspace_manager.read_bytes(source_path)
+                image_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            except PathTraversalError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        if not image_b64:
+            raise HTTPException(status_code=400, detail="Provide image_path, image_b64, or a multipart image file")
+
+        return (
+            {
+                "image_b64": image_b64,
+                "source_path": source_path,
+                "pipeline_type": pipeline_type,
+                "texture_size": texture_size,
+                "decimation_target": decimation_target,
+                "remesh": remesh,
+                "preprocess_image": preprocess_image,
+                "seed": seed,
+                "ss_guidance_strength": ss_guidance_strength,
+                "ss_sampling_steps": ss_sampling_steps,
+                "slat_guidance_strength": slat_guidance_strength,
+                "slat_sampling_steps": slat_sampling_steps,
+            },
+            source_bytes,
+        )
+
+    @app.get("/api/3d/models")
+    async def list_3d_models_endpoint() -> dict[str, Any]:
+        return {"models": workspace_manager.list_3d_models()}
+
+    @app.post("/api/3d/jobs", status_code=202)
+    async def submit_3d_job_endpoint(request: Request) -> JSONResponse:
+        params, source_bytes = await _parse_3d_request(request)
+        job_id = uuid.uuid4().hex[:16]
+        t_start = time.monotonic()
+        rec: dict[str, Any] = {
+            "job_id": job_id,
+            "status": "queued",
+            "stage": "queued",
+            "elapsed_s": 0.0,
+            "model": None,
+            "error": None,
+            "created_at": t_start,
+        }
+        models3d_jobs[job_id] = rec
+
+        async def _run() -> None:
+            rec["status"] = "running"
+            rec["stage"] = "submitting_to_colab"
+            try:
+                def _on_stage(stage: str) -> None:
+                    rec["stage"] = stage
+                    rec["elapsed_s"] = round(time.monotonic() - t_start, 1)
+
+                res = await colab_client.generate_3d_from_image(
+                    params["image_b64"],
+                    pipeline_type=params["pipeline_type"],
+                    seed=params["seed"],
+                    texture_size=params["texture_size"],
+                    decimation_target=params["decimation_target"],
+                    remesh=params["remesh"],
+                    preprocess_image=params["preprocess_image"],
+                    ss_guidance_strength=params["ss_guidance_strength"],
+                    ss_sampling_steps=params["ss_sampling_steps"],
+                    slat_guidance_strength=params["slat_guidance_strength"],
+                    slat_sampling_steps=params["slat_sampling_steps"],
+                    on_stage=_on_stage,
+                )
+                glb_bytes = base64.b64decode(res["glb_b64"])
+                saved = workspace_manager.save_generated_3d_model(
+                    glb_bytes,
+                    source_path=params["source_path"],
+                    source_image_bytes=source_bytes,
+                    pipeline_type=res.get("pipeline_type", params["pipeline_type"]),
+                    texture_size=res.get("texture_size", params["texture_size"]),
+                    decimation_target=res.get("decimation_target", params["decimation_target"]),
+                    remesh=res.get("remesh", params["remesh"]),
+                    seed=res.get("seed", params["seed"]),
+                    vertices=res.get("vertices", 0),
+                    faces=res.get("faces", 0),
+                    elapsed_s=res.get("elapsed_s", round(time.monotonic() - t_start, 2)),
+                    model=res.get("model", "microsoft/TRELLIS.2-4B"),
+                    note=res.get("note"),
+                )
+                rec["status"] = "done"
+                rec["stage"] = "done"
+                rec["model"] = saved
+                rec["elapsed_s"] = round(time.monotonic() - t_start, 1)
+            except Exception as exc:
+                rec["status"] = "error"
+                rec["stage"] = "error"
+                rec["error"] = str(exc)
+                rec["elapsed_s"] = round(time.monotonic() - t_start, 1)
+
+        asyncio.create_task(_run())
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": job_id, "status": rec["status"], "stage": rec["stage"]},
+        )
+
+    @app.get("/api/3d/jobs/{job_id}")
+    async def get_3d_job_endpoint(job_id: str) -> dict[str, Any]:
+        rec = models3d_jobs.get(job_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"3D job not found: {job_id}")
+        elapsed = rec["elapsed_s"]
+        if rec["status"] in ("queued", "running"):
+            elapsed = round(time.monotonic() - rec["created_at"], 1)
+        return {
+            "job_id": rec["job_id"],
+            "status": rec["status"],
+            "stage": rec["stage"],
+            "elapsed_s": elapsed,
+            "model": rec["model"],
+            "error": rec["error"],
+        }
+
+    @app.post("/api/3d/generate")
+    async def generate_3d_sync_endpoint(request: Request) -> dict[str, Any]:
+        params, source_bytes = await _parse_3d_request(request)
+        try:
+            res = await colab_client.generate_3d_from_image(
+                params["image_b64"],
+                pipeline_type=params["pipeline_type"],
+                seed=params["seed"],
+                texture_size=params["texture_size"],
+                decimation_target=params["decimation_target"],
+                remesh=params["remesh"],
+                preprocess_image=params["preprocess_image"],
+                ss_guidance_strength=params["ss_guidance_strength"],
+                ss_sampling_steps=params["ss_sampling_steps"],
+                slat_guidance_strength=params["slat_guidance_strength"],
+                slat_sampling_steps=params["slat_sampling_steps"],
+            )
+            glb_bytes = base64.b64decode(res["glb_b64"])
+            return workspace_manager.save_generated_3d_model(
+                glb_bytes,
+                source_path=params["source_path"],
+                source_image_bytes=source_bytes,
+                pipeline_type=res.get("pipeline_type", params["pipeline_type"]),
+                texture_size=res.get("texture_size", params["texture_size"]),
+                decimation_target=res.get("decimation_target", params["decimation_target"]),
+                remesh=res.get("remesh", params["remesh"]),
+                seed=res.get("seed", params["seed"]),
+                vertices=res.get("vertices", 0),
+                faces=res.get("faces", 0),
+                elapsed_s=res.get("elapsed_s"),
+                model=res.get("model", "microsoft/TRELLIS.2-4B"),
+                note=res.get("note"),
+            )
+        except ColabBridgeError as exc:
+            raise HTTPException(status_code=exc.status_code or 503, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"3D generation failed: {exc}") from exc
+
+    @app.delete("/api/3d/models/{model_id}")
+    async def delete_3d_model_endpoint(model_id: str) -> dict[str, Any]:
+        deleted = workspace_manager.delete_3d_model(model_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="3D model not found")
+        return {"ok": True, "id": model_id}
 
     # ------------------------------------------------------------------
     # Workspace, Files, Uploads, & Live Preview

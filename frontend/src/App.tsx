@@ -5,6 +5,7 @@ import type {
   ChatMessage,
   ContextUsage,
   FileTreeNode,
+  Generated3DModelItem,
   GeneratedImageItem,
   GitSummary,
   GpuStatus,
@@ -50,6 +51,7 @@ import {
   isHostedStaticOrigin,
   isHtmlPath,
   isImagePath,
+  list3DModels,
   listImages,
   listSessions,
   listSkills,
@@ -69,6 +71,7 @@ import { TopBar } from './components/TopBar';
 import { LeftRail } from './components/LeftRail';
 import { HarnessView } from './components/HarnessView';
 import { ImageStudioView } from './components/ImageStudioView';
+import { Studio3DView } from './components/Studio3DView';
 import { MemoryVaultView } from './components/MemoryVaultView';
 import { McpToolsView, type McpSubTab } from './components/McpToolsView';
 import { ComputeView } from './components/ComputeView';
@@ -288,6 +291,8 @@ export function App() {
 
   // Image Studio state
   const [gallery, setGallery] = useState<GeneratedImageItem[]>([]);
+  const [models3d, setModels3d] = useState<Generated3DModelItem[]>([]);
+  const [initial3DSource, setInitial3DSource] = useState<{ path: string; url: string } | null>(null);
   const [initialEditSource, setInitialEditSource] = useState<{ path: string; url: string } | null>(null);
 
   // Apply studio grade attribute & theme-color
@@ -346,6 +351,15 @@ export function App() {
     try {
       const imgs = await listImages();
       setGallery(imgs);
+    } catch {
+      // Ignore transient errors
+    }
+  }, []);
+
+  const refresh3DModels = useCallback(async () => {
+    try {
+      const items = await list3DModels();
+      setModels3d(items);
     } catch {
       // Ignore transient errors
     }
@@ -429,6 +443,7 @@ export function App() {
       refreshGpu(),
       refreshFiles(),
       refreshGallery(),
+      refresh3DModels(),
       refreshBrowser(),
       refreshChanges(),
       refreshSkillsAndRules(),
@@ -443,6 +458,7 @@ export function App() {
     refreshChanges,
     refreshFiles,
     refreshGallery,
+    refresh3DModels,
     refreshGpu,
     refreshSessions,
     refreshSkillsAndRules,
@@ -1502,6 +1518,32 @@ export function App() {
                 void refreshFiles();
               }}
               onRefreshGallery={() => void refreshGallery()}
+              onAttachToHarness={handleAttachFromStudio}
+              onSendTo3D={(src) => {
+                setInitial3DSource(src);
+                setMode('studio3d');
+              }}
+              onOpenCompute={() => setMode('compute')}
+            />
+          )}
+
+          {mode === 'studio3d' && (
+            <Studio3DView
+              models={models3d}
+              gallery={gallery}
+              fileTree={fileTree}
+              gpuStatus={gpuStatus}
+              initialSource={initial3DSource}
+              onClearInitialSource={() => setInitial3DSource(null)}
+              onModelCreated={(m) => {
+                setModels3d((prev) => [m, ...prev.filter((x) => x.id !== m.id)]);
+                void refreshFiles();
+              }}
+              onModelDeleted={(modelId) => {
+                setModels3d((prev) => prev.filter((x) => x.id !== modelId));
+                void refreshFiles();
+              }}
+              onRefreshModels={() => void refresh3DModels()}
               onAttachToHarness={handleAttachFromStudio}
               onOpenCompute={() => setMode('compute')}
             />

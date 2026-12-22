@@ -247,6 +247,79 @@ async def _handle_edit_image(args: dict[str, Any], ctx: ToolContext) -> dict[str
     }
 
 
+def _save_glb(workspace_root: Path, glb_bytes: bytes) -> tuple[str, str]:
+    out_dir = Path(workspace_root).resolve() / ".harness" / "models3d"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    filename = f"mesh_{stamp}_{uuid.uuid4().hex[:8]}.glb"
+    target = out_dir / filename
+    target.write_bytes(glb_bytes)
+    rel_path = f".harness/models3d/{filename}"
+    return rel_path, f"/api/files/raw?path={rel_path}"
+
+
+async def _handle_image_to_3d(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    if ctx.colab_client is None:
+        return {
+            "ok": False,
+            "error": "Colab GPU Bridge client is not configured. Connect your Colab URL in Compute settings.",
+        }
+    raw_path = _normalize_workspace_image_arg(str(args.get("image_path", "") or ""))
+    if not raw_path:
+        return {"ok": False, "error": "Missing required argument: image_path"}
+    try:
+        src_path = resolve_workspace_path(ctx.workspace_root, raw_path)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if not src_path.exists() or not src_path.is_file():
+        return {"ok": False, "error": f"Source image not found: {raw_path}"}
+
+    img_bytes = await asyncio.to_thread(src_path.read_bytes)
+    image_b64 = base64.b64encode(img_bytes).decode("ascii")
+    pipeline_type = str(args.get("pipeline_type") or "auto")
+    texture_size = int(args.get("texture_size", 2048) or 2048)
+    decimation_target = int(args.get("decimation_target", 300000) or 300000)
+    remesh = bool(args.get("remesh", True))
+    preprocess_image = bool(args.get("preprocess_image", True))
+    seed = int(args["seed"]) if args.get("seed") is not None else None
+
+    fn = ctx.colab_client.generate_3d_from_image
+    raw_resp = fn(
+        image_b64,
+        **_filter_kwargs(
+            fn,
+            {
+                "pipeline_type": pipeline_type,
+                "texture_size": texture_size,
+                "decimation_target": decimation_target,
+                "remesh": remesh,
+                "preprocess_image": preprocess_image,
+                "seed": seed,
+            },
+        ),
+    )
+    if inspect.isawaitable(raw_resp):
+        raw_resp = await raw_resp
+
+    glb_b64 = str(raw_resp.get("glb_b64") or "")
+    if not glb_b64:
+        return {"ok": False, "error": "TRELLIS.2 response did not contain glb_b64."}
+    glb_bytes = base64.b64decode(glb_b64)
+    rel_path, url = await asyncio.to_thread(_save_glb, ctx.workspace_root, glb_bytes)
+    return {
+        "ok": True,
+        "path": rel_path,
+        "url": url,
+        "source_path": to_rel_posix(ctx.workspace_root, src_path),
+        "vertices": int(raw_resp.get("vertices") or 0),
+        "faces": int(raw_resp.get("faces") or 0),
+        "size_bytes": len(glb_bytes),
+        "pipeline_type": raw_resp.get("pipeline_type", pipeline_type),
+        "seed": raw_resp.get("seed", seed),
+        "elapsed_s": round(float(raw_resp.get("elapsed_s") or 0.0), 3),
+    }
+
+
 def register_image_tools(registry: ToolRegistry) -> None:
     """Register Qwen-Image-2.1 text-to-image and image-editing tools."""
     specs = [
@@ -339,6 +412,49 @@ def register_image_tools(registry: ToolRegistry) -> None:
                 "required": ["image_path", "prompt"],
             },
             handler=_handle_edit_image,
+        ),
+        ToolSpec(
+            name="image_to_3d",
+            description=(
+                "Convert a workspace image into a textured PBR 3D mesh (.glb) using "
+                "microsoft/TRELLIS.2-4B on Colab and save it inside .harness/models3d/."
+            ),
+            category="image",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "image_path": {
+                        "type": "string",
+                        "description": "Relative path within the workspace to the source image.",
+                    },
+                    "pipeline_type": {
+                        "type": "string",
+                        "enum": ["auto", "512", "1024_cascade", "1536_cascade"],
+                        "default": "auto",
+                    },
+                    "texture_size": {
+                        "type": "integer",
+                        "default": 2048,
+                    },
+                    "decimation_target": {
+                        "type": "integer",
+                        "default": 300000,
+                    },
+                    "remesh": {
+                        "type": "boolean",
+                        "default": True,
+                    },
+                    "preprocess_image": {
+                        "type": "boolean",
+                        "default": True,
+                    },
+                    "seed": {
+                        "type": "integer",
+                    },
+                },
+                "required": ["image_path"],
+            },
+            handler=_handle_image_to_3d,
         ),
     ]
     for spec in specs:
