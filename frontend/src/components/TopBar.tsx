@@ -34,7 +34,6 @@ interface TopBarProps {
 
 const MODE_LABELS: Record<WorkbenchMode, string> = {
   harness: 'Agent harness',
-  rpg: '???',
   studio: 'Image studio',
   memory: 'Memory vault',
   mcp: 'MCP & tools',
@@ -133,7 +132,7 @@ export function TopBar({
           </span>
         )}
 
-        {!isSimple && mode !== 'rpg' && workspaceRoot && (
+        {!isSimple && workspaceRoot && (
           <button
             type="button"
             onClick={onOpenMountPrompt}
@@ -151,7 +150,7 @@ export function TopBar({
           </button>
         )}
 
-        {!isSimple && mode !== 'rpg' && gitSummary?.is_git && (
+        {!isSimple && gitSummary?.is_git && (
           <button
             type="button"
             onClick={onOpenChanges}

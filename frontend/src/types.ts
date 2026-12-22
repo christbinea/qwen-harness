@@ -1,9 +1,8 @@
-export type WorkbenchMode = 'harness' | 'rpg' | 'studio' | 'memory' | 'mcp' | 'automations' | 'compute';
+export type WorkbenchMode = 'harness' | 'studio' | 'memory' | 'mcp' | 'automations' | 'compute';
 export type InspectorTab = 'editor' | 'preview' | 'browser' | 'terminal' | 'changes';
 export type StudioGrade = 'evening' | 'light';
 export type HarnessMode = 'agent' | 'plan' | 'ask';
 export type UiExperience = 'simple' | 'full';
-export type RpgCodexCategory = 'character' | 'inventory' | 'location' | 'quest' | 'lore';
 
 export interface HarnessConfig {
   colab_base_url: string;
@@ -40,7 +39,6 @@ export interface SessionSummary {
   id: string;
   title: string;
   workspace_path?: string;
-  kind?: 'harness' | 'rpg';
   pinned?: boolean;
   created_at: string;
   updated_at: string;
@@ -80,50 +78,6 @@ export interface GeneratedImageItem {
   elapsed_s?: number;
   created_at?: string;
   source_path?: string;
-  character_ids?: string[];
-  character_names?: string[];
-  reference_images?: string[];
-  consistency_mode?: 'omni' | 'prompt' | string;
-  message_id?: string;
-}
-
-export interface RpgCodexEntry {
-  id: string;
-  session_id: string;
-  category: RpgCodexCategory;
-  name: string;
-  summary: string;
-  appearance: string;
-  attributes: Record<string, unknown>;
-  reference_image_path: string;
-  reference_image_url: string;
-  pinned: boolean;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface RpgSessionSettings {
-  session_id: string;
-  premise: string;
-  art_style: string;
-  negative_prompt: string;
-  aspect_ratio: '1:1' | '16:9' | '3:4' | '4:3' | string;
-  auto_track_memory: boolean;
-  image_consistency_mode: 'omni' | 'prompt' | string;
-  seed_base: number | null;
-  updated_at?: string;
-}
-
-export interface RpgIllustrateOptions {
-  custom_prompt?: string;
-  character_ids?: string[];
-  use_reference_images?: boolean;
-  aspect_ratio?: '1:1' | '16:9' | '3:4' | '4:3';
-  steps?: number;
-  turbo?: boolean;
-  seed?: number | null;
-  art_style_override?: string;
-  use_llm_director?: 'auto' | 'always' | 'never';
 }
 
 export interface MemoryEventItem {

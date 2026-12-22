@@ -13,10 +13,6 @@ import type {
   InspectorTab,
   MessageAttachment,
   PendingApproval,
-  RpgCodexCategory,
-  RpgCodexEntry,
-  RpgIllustrateOptions,
-  RpgSessionSettings,
   SessionPlan,
   SessionSummary,
   SkillInfo,
@@ -35,13 +31,9 @@ import {
   createMemory,
   createSession,
   deleteFile,
-  deleteRpgBubbleImage,
-  deleteRpgCodexEntry,
   deleteSession,
-  extractRpgCodex,
   extractSessionMemories,
   forkSession,
-  generateRpgCharacterPortrait,
   getBrowserState,
   getChangesOverview,
   getConfig,
@@ -50,43 +42,32 @@ import {
   getGpuStatus,
   getRawFileUrl,
   getRemoteBackendConfig,
-  getRpgSettings,
   getSession,
   getSessionExportUrl,
   getSessionPlan,
   getWorkspaceGit,
   getWorkspaceRules,
-  illustrateRpgBubble,
   isHostedStaticOrigin,
   isHtmlPath,
   isImagePath,
   listImages,
-  listRpgCodex,
   listSessions,
   listSkills,
   listWorkflows,
   pinSession,
-  promoteImageToCharacterPortrait,
   renameSession,
   restoreCheckpoint,
   saveFileContent,
   selectWorkspace,
-  stopRpgSession,
   stopSession,
   streamChat,
-  streamRpgChat,
   truncateMessagesFrom,
   updateConfig,
-  updateRpgCodexEntry,
-  updateRpgSettings,
   uploadFiles,
-  uploadRpgCharacterPortrait,
-  createRpgCodexEntry,
 } from './api';
 import { TopBar } from './components/TopBar';
 import { LeftRail } from './components/LeftRail';
 import { HarnessView } from './components/HarnessView';
-import { RpgView } from './components/RpgView';
 import { ImageStudioView } from './components/ImageStudioView';
 import { MemoryVaultView } from './components/MemoryVaultView';
 import { McpToolsView, type McpSubTab } from './components/McpToolsView';
@@ -168,30 +149,6 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
 
-  // Isolated RPG ("???") Story state
-  const DEFAULT_RPG_SETTINGS: RpgSessionSettings = {
-    session_id: '',
-    premise: '',
-    art_style:
-      'cinematic dark fantasy illustration, dramatic chiaroscuro lighting, detailed brushwork, crisp facial fidelity, subtle film grain',
-    negative_prompt:
-      'blurry, deformed hands, extra limbs, inconsistent face, watermark, text overlay, lowres',
-    aspect_ratio: '1:1',
-    auto_track_memory: true,
-    image_consistency_mode: 'omni',
-    seed_base: null,
-  };
-  const [rpgSessions, setRpgSessions] = useState<SessionSummary[]>([]);
-  const [activeRpgSessionId, setActiveRpgSessionId] = useState<string | null>(null);
-  const [rpgMessages, setRpgMessages] = useState<ChatMessage[]>([]);
-  const [rpgStreaming, setRpgStreaming] = useState(false);
-  const [rpgCodex, setRpgCodex] = useState<RpgCodexEntry[]>([]);
-  const [rpgSettings, setRpgSettings] = useState<RpgSessionSettings>(DEFAULT_RPG_SETTINGS);
-  const [illustratingMsgIds, setIllustratingMsgIds] = useState<Set<string>>(() => new Set());
-  const [generatingPortraitIds, setGeneratingPortraitIds] = useState<Set<string>>(() => new Set());
-  const [syncingCodex, setSyncingCodex] = useState(false);
-  const activeRpgSessionIdRef = useRef<string | null>(null);
-  const rpgRunsRef = useRef<Map<string, { assistantMsg: ChatMessage; controller: AbortController }>>(new Map());
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
   const [enableThinking, setEnableThinking] = useState(false);
@@ -401,60 +358,11 @@ export function App() {
 
   const refreshSessions = useCallback(async () => {
     try {
-      const list = await listSessions('harness');
+      const list = await listSessions();
       setSessions(list);
       return list;
     } catch {
       return [];
-    }
-  }, []);
-
-  const refreshRpgSessions = useCallback(async () => {
-    try {
-      const list = await listSessions('rpg');
-      setRpgSessions(list);
-      return list;
-    } catch {
-      return [];
-    }
-  }, []);
-
-  const refreshRpgCodex = useCallback(async (sid: string) => {
-    try {
-      const entries = await listRpgCodex(sid, undefined, true);
-      if (activeRpgSessionIdRef.current === sid) setRpgCodex(entries);
-    } catch {
-      // Ignore transient errors
-    }
-  }, []);
-
-  const loadRpgSessionById = useCallback(async (id: string) => {
-    activeRpgSessionIdRef.current = id;
-    setActiveRpgSessionId(id);
-    const activeRun = rpgRunsRef.current.get(id);
-    setRpgStreaming(Boolean(activeRun));
-    try {
-      const [detail, codexEntries, cfg] = await Promise.all([
-        getSession(id),
-        listRpgCodex(id, undefined, true).catch(() => [] as RpgCodexEntry[]),
-        getRpgSettings(id).catch(() => ({ ...DEFAULT_RPG_SETTINGS, session_id: id })),
-      ]);
-      if (activeRpgSessionIdRef.current !== id) return;
-      const latestRun = rpgRunsRef.current.get(id);
-      if (latestRun) {
-        const base = detail.messages.filter((m) => m.id !== latestRun.assistantMsg.id);
-        setRpgMessages([...base, latestRun.assistantMsg]);
-        setRpgStreaming(true);
-      } else {
-        setRpgMessages(detail.messages);
-        setRpgStreaming(false);
-      }
-      setRpgCodex(codexEntries);
-      setRpgSettings(cfg);
-    } catch {
-      if (activeRpgSessionIdRef.current !== id) return;
-      const latestRun = rpgRunsRef.current.get(id);
-      setRpgMessages(latestRun ? [latestRun.assistantMsg] : []);
     }
   }, []);
 
@@ -516,9 +424,8 @@ export function App() {
       // Backend may still be booting or unconnected on GitHub Pages
     }
 
-    const [sessList, rpgList] = await Promise.all([
+    const [sessList] = await Promise.all([
       refreshSessions(),
-      refreshRpgSessions(),
       refreshGpu(),
       refreshFiles(),
       refreshGallery(),
@@ -530,18 +437,13 @@ export function App() {
     if (sessList.length > 0) {
       await loadSessionById(sessList[0].id);
     }
-    if (rpgList.length > 0) {
-      await loadRpgSessionById(rpgList[0].id);
-    }
   }, [
-    loadRpgSessionById,
     loadSessionById,
     refreshBrowser,
     refreshChanges,
     refreshFiles,
     refreshGallery,
     refreshGpu,
-    refreshRpgSessions,
     refreshSessions,
     refreshSkillsAndRules,
   ]);
@@ -1362,379 +1264,7 @@ export function App() {
     void handleSendMessage(text);
   };
 
-  // ------------------------------------------------------------------
-  // RPG ("???") Story Handlers
-  // ------------------------------------------------------------------
-
-  const handleCreateRpgSession = async () => {
-    try {
-      const created = await createSession('New story', 'rpg');
-      setRpgSessions((prev) => [created, ...prev]);
-      activeRpgSessionIdRef.current = created.id;
-      setActiveRpgSessionId(created.id);
-      setRpgMessages([]);
-      setRpgStreaming(false);
-      setRpgCodex([]);
-      setRpgSettings({ ...DEFAULT_RPG_SETTINGS, session_id: created.id });
-      setMode('rpg');
-    } catch {
-      addToast('Unable to create story thread', 'warn');
-    }
-  };
-
-  const handleRenameRpgSession = async (id: string, title: string) => {
-    try {
-      const updated = await renameSession(id, title);
-      setRpgSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title: updated.title || title } : s)));
-    } catch {
-      // Ignore
-    }
-  };
-
-  const handlePinRpgSession = async (id: string, pinned: boolean) => {
-    try {
-      await pinSession(id, pinned);
-      await refreshRpgSessions();
-    } catch {
-      // Ignore
-    }
-  };
-
-  const handleDeleteRpgSession = async (id: string) => {
-    try {
-      const run = rpgRunsRef.current.get(id);
-      if (run) {
-        run.controller.abort();
-        rpgRunsRef.current.delete(id);
-      }
-      await deleteSession(id);
-      const remaining = rpgSessions.filter((s) => s.id !== id);
-      setRpgSessions(remaining);
-      if (activeRpgSessionId === id) {
-        if (remaining.length > 0) {
-          await loadRpgSessionById(remaining[0].id);
-        } else {
-          activeRpgSessionIdRef.current = null;
-          setActiveRpgSessionId(null);
-          setRpgMessages([]);
-          setRpgCodex([]);
-          setRpgStreaming(false);
-          setRpgSettings(DEFAULT_RPG_SETTINGS);
-        }
-      }
-    } catch {
-      // Ignore
-    }
-  };
-
-  const ensureActiveRpgSession = async (titleHint = 'New story'): Promise<string> => {
-    if (activeRpgSessionIdRef.current) return activeRpgSessionIdRef.current;
-    const created = await createSession(titleHint.slice(0, 48) || 'New story', 'rpg');
-    activeRpgSessionIdRef.current = created.id;
-    setActiveRpgSessionId(created.id);
-    setRpgSessions((prev) => [created, ...prev]);
-    setRpgSettings((prev) => ({ ...prev, session_id: created.id }));
-    return created.id;
-  };
-
-  const handleSendRpgMessage = async (text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    const sessionId = await ensureActiveRpgSession(trimmed);
-    const prior = rpgRunsRef.current.get(sessionId);
-    if (prior) {
-      prior.controller.abort();
-      rpgRunsRef.current.delete(sessionId);
-    }
-
-    let userTempId = `user-${Date.now()}`;
-    let asstTempId = `assistant-${Date.now() + 1}`;
-    const userMsg: ChatMessage = {
-      id: userTempId,
-      role: 'user',
-      content: trimmed,
-      created_at: new Date().toISOString(),
-    };
-    const asstMsg: ChatMessage = {
-      id: asstTempId,
-      role: 'assistant',
-      content: '',
-      thinking: '',
-      images: [],
-      isStreaming: true,
-      statusText: 'Weaving scene...',
-      created_at: new Date().toISOString(),
-    };
-
-    const controller = new AbortController();
-    const runRecord = { assistantMsg: asstMsg, controller };
-    rpgRunsRef.current.set(sessionId, runRecord);
-    if (activeRpgSessionIdRef.current === sessionId) {
-      setRpgMessages((prev) => [...prev, userMsg, asstMsg]);
-      setRpgStreaming(true);
-    }
-
-    const patchAsst = (updater: (m: ChatMessage) => ChatMessage) => {
-      const next = updater(runRecord.assistantMsg);
-      runRecord.assistantMsg = next;
-      if (activeRpgSessionIdRef.current === sessionId) {
-        setRpgMessages((prev) =>
-          prev.some((m) => m.id === asstTempId || m.id === next.id)
-            ? prev.map((m) => (m.id === asstTempId || m.id === next.id ? next : m))
-            : [...prev, next],
-        );
-      }
-    };
-
-    try {
-      await streamRpgChat(
-        sessionId,
-        {
-          message: trimmed,
-          enable_thinking: enableThinking,
-          temperature,
-          max_tokens: Math.min(maxTokens, 4096),
-        },
-        (evt) => {
-          const { event, data } = evt;
-          if (event === 'message_saved' && typeof data.user_message_id === 'string') {
-            const realUserId = data.user_message_id;
-            const prevUserId = userTempId;
-            userTempId = realUserId;
-            if (activeRpgSessionIdRef.current === sessionId) {
-              setRpgMessages((prev) =>
-                prev.map((m) => (m.id === prevUserId ? { ...m, id: realUserId } : m)),
-              );
-            }
-          } else if (event === 'status') {
-            patchAsst((m) => ({ ...m, statusText: String(data.message ?? m.statusText ?? '') }));
-          } else if (event === 'thinking') {
-            const d = String(data.delta ?? '');
-            if (d) patchAsst((m) => ({ ...m, thinking: (m.thinking ?? '') + d }));
-          } else if (event === 'token') {
-            const d = String(data.delta ?? '');
-            if (d) patchAsst((m) => ({ ...m, content: m.content + d }));
-          } else if (event === 'rpg_memory_update') {
-            if (Array.isArray(data.entries)) {
-              void refreshRpgCodex(sessionId);
-            }
-            addToast(`Story Codex updated (${String(data.changed ?? 1)})`);
-          } else if (event === 'error') {
-            patchAsst((m) => ({ ...m, isStreaming: false, error: String(data.message ?? 'Story stream error') }));
-          } else if (event === 'done') {
-            const realAsstId = typeof data.message_id === 'string' ? data.message_id : asstTempId;
-            const oldAsstId = asstTempId;
-            asstTempId = realAsstId;
-            const meta = (data.meta && typeof data.meta === 'object' ? data.meta : undefined) as ChatMessage['meta'];
-            const finalContent = typeof data.content === 'string' ? data.content : runRecord.assistantMsg.content;
-            runRecord.assistantMsg = {
-              ...runRecord.assistantMsg,
-              id: realAsstId,
-              content: finalContent,
-              isStreaming: false,
-              meta,
-            };
-            if (activeRpgSessionIdRef.current === sessionId) {
-              setRpgMessages((prev) =>
-                prev.map((m) => (m.id === oldAsstId ? runRecord.assistantMsg : m)),
-              );
-            }
-          }
-        },
-        controller.signal,
-      );
-    } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
-        patchAsst((m) => ({
-          ...m,
-          isStreaming: false,
-          error: err instanceof Error ? err.message : 'Lost connection to Colab backend',
-        }));
-      }
-    } finally {
-      rpgRunsRef.current.delete(sessionId);
-      if (activeRpgSessionIdRef.current === sessionId) {
-        setRpgStreaming(false);
-        setRpgMessages((prev) =>
-          prev.map((m) => (m.id === asstTempId ? { ...m, isStreaming: false } : m)),
-        );
-      }
-      void refreshRpgSessions();
-    }
-  };
-
-  const handleStopRpg = () => {
-    const sid = activeRpgSessionIdRef.current;
-    if (!sid) return;
-    const run = rpgRunsRef.current.get(sid);
-    if (run) run.controller.abort();
-    void stopRpgSession(sid).catch(() => {});
-  };
-
-  const handleRpgEditAndResend = async (messageId: string, newText: string) => {
-    const sid = activeRpgSessionIdRef.current;
-    if (!sid) return;
-    try {
-      await truncateMessagesFrom(sid, messageId, true);
-      const idx = rpgMessages.findIndex((m) => m.id === messageId);
-      if (idx >= 0) setRpgMessages((prev) => prev.slice(0, idx));
-      await handleSendRpgMessage(newText);
-    } catch {
-      addToast('Unable to edit message', 'warn');
-    }
-  };
-
-  const handleRpgRegenerate = async (assistantMessageId: string) => {
-    const sid = activeRpgSessionIdRef.current;
-    if (!sid) return;
-    const idx = rpgMessages.findIndex((m) => m.id === assistantMessageId);
-    if (idx <= 0) return;
-    const prevUser = [...rpgMessages.slice(0, idx)].reverse().find((m) => m.role === 'user');
-    if (!prevUser) return;
-    await handleRpgEditAndResend(prevUser.id, prevUser.content);
-  };
-
-  const handleIllustrateRpgBubble = async (messageId: string, opts?: RpgIllustrateOptions) => {
-    const sid = activeRpgSessionIdRef.current;
-    if (!sid) return;
-    setIllustratingMsgIds((prev) => new Set(prev).add(messageId));
-    try {
-      const res = await illustrateRpgBubble(sid, messageId, opts);
-      if (res.message && activeRpgSessionIdRef.current === sid) {
-        setRpgMessages((prev) => prev.map((m) => (m.id === messageId ? res.message! : m)));
-      } else {
-        setRpgMessages((prev) =>
-          prev.map((m) =>
-            m.id === messageId ? { ...m, images: [...(m.images ?? []), res.image] } : m,
-          ),
-        );
-      }
-      addToast(
-        res.image.consistency_mode === 'omni'
-          ? 'Scene rendered with Omni character refs'
-          : 'Scene rendered for bubble',
-      );
-    } catch (err) {
-      addToast(err instanceof Error ? err.message : 'Scene rendering failed', 'warn');
-    } finally {
-      setIllustratingMsgIds((prev) => {
-        const next = new Set(prev);
-        next.delete(messageId);
-        return next;
-      });
-    }
-  };
-
-  const handleDeleteRpgBubbleImage = async (messageId: string, imageId: string) => {
-    const sid = activeRpgSessionIdRef.current;
-    if (!sid) return;
-    try {
-      const updated = await deleteRpgBubbleImage(sid, messageId, imageId);
-      if (updated && activeRpgSessionIdRef.current === sid) {
-        setRpgMessages((prev) => prev.map((m) => (m.id === messageId ? updated : m)));
-      }
-    } catch {
-      addToast('Unable to remove image', 'warn');
-    }
-  };
-
-  const handleCreateRpgCodexEntry = async (payload: {
-    category: RpgCodexCategory;
-    name: string;
-    summary?: string;
-    appearance?: string;
-    attributes?: Record<string, unknown>;
-    pinned?: boolean;
-  }) => {
-    const sid = await ensureActiveRpgSession('New story');
-    const created = await createRpgCodexEntry({ ...payload, session_id: sid });
-    setRpgCodex((prev) => [created, ...prev]);
-    addToast(`Added ${created.name} to Codex`);
-  };
-
-  const handleUpdateRpgCodexEntry = async (
-    entryId: string,
-    patch: Partial<{
-      category: RpgCodexCategory;
-      name: string;
-      summary: string;
-      appearance: string;
-      attributes: Record<string, unknown>;
-      pinned: boolean;
-    }>,
-  ) => {
-    const updated = await updateRpgCodexEntry(entryId, patch);
-    setRpgCodex((prev) => prev.map((e) => (e.id === entryId ? updated : e)));
-  };
-
-  const handleDeleteRpgCodexEntry = async (entryId: string) => {
-    await deleteRpgCodexEntry(entryId);
-    setRpgCodex((prev) => prev.filter((e) => e.id !== entryId));
-  };
-
-  const handleGenerateRpgPortrait = async (entryId: string) => {
-    setGeneratingPortraitIds((prev) => new Set(prev).add(entryId));
-    try {
-      const res = await generateRpgCharacterPortrait(entryId);
-      setRpgCodex((prev) => prev.map((e) => (e.id === entryId ? res.entry : e)));
-      addToast(`Reference portrait saved for ${res.entry.name}`);
-    } catch (err) {
-      addToast(err instanceof Error ? err.message : 'Portrait generation failed', 'warn');
-    } finally {
-      setGeneratingPortraitIds((prev) => {
-        const next = new Set(prev);
-        next.delete(entryId);
-        return next;
-      });
-    }
-  };
-
-  const handleUploadRpgPortrait = async (entryId: string, file: File) => {
-    try {
-      const updated = await uploadRpgCharacterPortrait(entryId, file);
-      setRpgCodex((prev) => prev.map((e) => (e.id === entryId ? updated : e)));
-      addToast(`Uploaded portrait for ${updated.name}`);
-    } catch (err) {
-      addToast(err instanceof Error ? err.message : 'Upload failed', 'warn');
-    }
-  };
-
-  const handlePromoteBubbleImage = async (entryId: string, imagePath: string) => {
-    try {
-      const updated = await promoteImageToCharacterPortrait(entryId, imagePath);
-      setRpgCodex((prev) => prev.map((e) => (e.id === entryId ? updated : e)));
-      addToast(`Pinned as reference portrait for ${updated.name}`);
-    } catch (err) {
-      addToast(err instanceof Error ? err.message : 'Unable to pin reference portrait', 'warn');
-    }
-  };
-
-  const handleSyncRpgCodex = async () => {
-    const sid = activeRpgSessionIdRef.current;
-    if (!sid) return;
-    setSyncingCodex(true);
-    try {
-      const res = await extractRpgCodex(sid);
-      setRpgCodex(res.entries);
-      addToast(`Synced ${res.added_or_updated} Codex entries`);
-    } catch (err) {
-      addToast(err instanceof Error ? err.message : 'Codex sync failed', 'warn');
-    } finally {
-      setSyncingCodex(false);
-    }
-  };
-
-  const handleUpdateRpgSettings = async (
-    patch: Partial<Omit<RpgSessionSettings, 'session_id' | 'updated_at'>>,
-  ) => {
-    const sid = await ensureActiveRpgSession('New story');
-    const updated = await updateRpgSettings(sid, patch);
-    setRpgSettings(updated);
-    addToast('Story style saved');
-  };
-
   const activeSession = sessions.find((s) => s.id === activeSessionId);
-  const activeRpgSession = rpgSessions.find((s) => s.id === activeRpgSessionId);
 
   return (
     <div
@@ -1807,13 +1337,6 @@ export function App() {
                 onRenameSession={(id, title) => void handleRenameSession(id, title)}
                 onPinSession={(id, pinned) => void handlePinSession(id, pinned)}
                 onDeleteSession={(id) => void handleDeleteSession(id)}
-                rpgSessions={rpgSessions}
-                activeRpgSessionId={activeRpgSessionId}
-                onSelectRpgSession={(id) => void loadRpgSessionById(id)}
-                onCreateRpgSession={() => void handleCreateRpgSession()}
-                onRenameRpgSession={(id, title) => void handleRenameRpgSession(id, title)}
-                onPinRpgSession={(id, pinned) => void handlePinRpgSession(id, pinned)}
-                onDeleteRpgSession={(id) => void handleDeleteRpgSession(id)}
                 workspaceRoot={workspaceRoot}
                 fileTree={fileTree}
                 activeFilePath={openFilePath}
@@ -1869,13 +1392,6 @@ export function App() {
                   onRenameSession={(id, title) => void handleRenameSession(id, title)}
                   onPinSession={(id, pinned) => void handlePinSession(id, pinned)}
                   onDeleteSession={(id) => void handleDeleteSession(id)}
-                  rpgSessions={rpgSessions}
-                  activeRpgSessionId={activeRpgSessionId}
-                  onSelectRpgSession={(id) => void loadRpgSessionById(id)}
-                  onCreateRpgSession={() => void handleCreateRpgSession()}
-                  onRenameRpgSession={(id, title) => void handleRenameRpgSession(id, title)}
-                  onPinRpgSession={(id, pinned) => void handlePinRpgSession(id, pinned)}
-                  onDeleteRpgSession={(id) => void handleDeleteRpgSession(id)}
                   workspaceRoot={workspaceRoot}
                   fileTree={fileTree}
                   activeFilePath={openFilePath}
@@ -1971,46 +1487,6 @@ export function App() {
               onOpenCompute={() => setMode('compute')}
               workspaceRoot={workspaceRoot}
               uiExperience={uiExperience}
-            />
-          )}
-
-          {mode === 'rpg' && (
-            <RpgView
-              sessionId={activeRpgSessionId}
-              sessionTitle={activeRpgSession?.title || '???'}
-              messages={rpgMessages}
-              isStreaming={rpgStreaming}
-              codex={rpgCodex}
-              settings={rpgSettings}
-              gpuStatus={gpuStatus}
-              isMobile={isMobile}
-              temperature={temperature}
-              maxTokens={maxTokens}
-              enableThinking={enableThinking}
-              onTemperatureChange={setTemperature}
-              onMaxTokensChange={(val) => {
-                setMaxTokens(val);
-                void updateConfig({ max_tokens: val }).catch(() => {});
-              }}
-              onToggleThinking={handleToggleThinking}
-              onSendMessage={handleSendRpgMessage}
-              onStopStreaming={handleStopRpg}
-              onEditAndResend={handleRpgEditAndResend}
-              onRegenerate={handleRpgRegenerate}
-              onIllustrateBubble={handleIllustrateRpgBubble}
-              onDeleteBubbleImage={handleDeleteRpgBubbleImage}
-              onCreateCodexEntry={handleCreateRpgCodexEntry}
-              onUpdateCodexEntry={handleUpdateRpgCodexEntry}
-              onDeleteCodexEntry={handleDeleteRpgCodexEntry}
-              onGeneratePortrait={handleGenerateRpgPortrait}
-              onUploadPortrait={handleUploadRpgPortrait}
-              onPromoteBubbleImage={handlePromoteBubbleImage}
-              onSyncCodex={handleSyncRpgCodex}
-              onUpdateSettings={handleUpdateRpgSettings}
-              onOpenCompute={() => setMode('compute')}
-              illustratingMsgIds={illustratingMsgIds}
-              generatingPortraitIds={generatingPortraitIds}
-              syncingCodex={syncingCodex}
             />
           )}
 

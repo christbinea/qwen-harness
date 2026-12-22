@@ -158,35 +158,6 @@ class MemoryStore:
 
                 CREATE INDEX IF NOT EXISTS idx_automation_runs_auto_started
                     ON automation_runs(automation_id, started_at DESC);
-
-                CREATE TABLE IF NOT EXISTS rpg_codex (
-                    id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL DEFAULT '',
-                    category TEXT NOT NULL DEFAULT 'character',
-                    name TEXT NOT NULL,
-                    summary TEXT NOT NULL DEFAULT '',
-                    appearance TEXT NOT NULL DEFAULT '',
-                    attributes TEXT NOT NULL DEFAULT '{}',
-                    reference_image_path TEXT NOT NULL DEFAULT '',
-                    pinned INTEGER NOT NULL DEFAULT 1,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_rpg_codex_session_cat
-                    ON rpg_codex(session_id, category, pinned DESC, updated_at DESC);
-
-                CREATE TABLE IF NOT EXISTS rpg_session_settings (
-                    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-                    premise TEXT NOT NULL DEFAULT '',
-                    art_style TEXT NOT NULL DEFAULT 'cinematic dark fantasy illustration, dramatic chiaroscuro lighting, detailed brushwork, crisp facial fidelity, subtle film grain',
-                    negative_prompt TEXT NOT NULL DEFAULT 'blurry, deformed hands, extra limbs, inconsistent face, watermark, text overlay, lowres',
-                    aspect_ratio TEXT NOT NULL DEFAULT '1:1',
-                    auto_track_memory INTEGER NOT NULL DEFAULT 1,
-                    image_consistency_mode TEXT NOT NULL DEFAULT 'omni',
-                    seed_base INTEGER,
-                    updated_at TEXT NOT NULL
-                );
                 """
             )
             sess_cols = {
@@ -195,8 +166,6 @@ class MemoryStore:
             }
             if "pinned" not in sess_cols:
                 cur.execute("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
-            if "kind" not in sess_cols:
-                cur.execute("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'harness'")
             cols = {
                 row["name"]
                 for row in cur.execute("PRAGMA table_info(messages)").fetchall()
@@ -215,30 +184,23 @@ class MemoryStore:
     # Sessions
     # ------------------------------------------------------------------
 
-    def create_session(
-        self,
-        title: str = "New Session",
-        workspace_path: str = "",
-        kind: str = "harness",
-    ) -> dict[str, Any]:
+    def create_session(self, title: str = "New Session", workspace_path: str = "") -> dict[str, Any]:
         session_id = uuid.uuid4().hex[:12]
         now = _utc_now()
         clean_title = (title or "New Session").strip() or "New Session"
-        clean_kind = "rpg" if kind == "rpg" else "harness"
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO sessions (id, title, workspace_path, kind, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO sessions (id, title, workspace_path, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (session_id, clean_title, workspace_path, clean_kind, now, now),
+                (session_id, clean_title, workspace_path, now, now),
             )
             self._conn.commit()
         return {
             "id": session_id,
             "title": clean_title,
             "workspace_path": workspace_path,
-            "kind": clean_kind,
             "pinned": False,
             "created_at": now,
             "updated_at": now,
@@ -246,68 +208,43 @@ class MemoryStore:
             "messages": [],
         }
 
-    def list_sessions(self, limit: int = 100, kind: str | None = None) -> list[dict[str, Any]]:
+    def list_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
-            if kind in ("harness", "rpg"):
-                rows = self._conn.execute(
-                    """
-                    SELECT
-                        s.id,
-                        s.title,
-                        s.workspace_path,
-                        s.kind,
-                        s.pinned,
-                        s.created_at,
-                        s.updated_at,
-                        COUNT(m.id) AS message_count
-                    FROM sessions s
-                    LEFT JOIN messages m ON m.session_id = s.id
-                    WHERE s.kind = ?
-                    GROUP BY s.id
-                    ORDER BY s.pinned DESC, s.updated_at DESC
-                    LIMIT ?
-                    """,
-                    (kind, limit),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT
-                        s.id,
-                        s.title,
-                        s.workspace_path,
-                        s.kind,
-                        s.pinned,
-                        s.created_at,
-                        s.updated_at,
-                        COUNT(m.id) AS message_count
-                    FROM sessions s
-                    LEFT JOIN messages m ON m.session_id = s.id
-                    GROUP BY s.id
-                    ORDER BY s.pinned DESC, s.updated_at DESC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = self._conn.execute(
+                """
+                SELECT
+                    s.id,
+                    s.title,
+                    s.workspace_path,
+                    s.pinned,
+                    s.created_at,
+                    s.updated_at,
+                    COUNT(m.id) AS message_count
+                FROM sessions s
+                LEFT JOIN messages m ON m.session_id = s.id
+                GROUP BY s.id
+                ORDER BY s.pinned DESC, s.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
             out = []
             for row in rows:
                 d = dict(row)
                 d["pinned"] = bool(d.get("pinned", 0))
-                d["kind"] = d.get("kind") or "harness"
                 out.append(d)
             return out
 
     def get_session(self, session_id: str, *, include_messages: bool = True) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, title, workspace_path, kind, pinned, created_at, updated_at FROM sessions WHERE id = ?",
+                "SELECT id, title, workspace_path, pinned, created_at, updated_at FROM sessions WHERE id = ?",
                 (session_id,),
             ).fetchone()
             if row is None:
                 return None
             session = dict(row)
             session["pinned"] = bool(session.get("pinned", 0))
-            session["kind"] = session.get("kind") or "harness"
             if include_messages:
                 msgs = self.get_messages(session_id)
                 session["messages"] = msgs
@@ -345,7 +282,6 @@ class MemoryStore:
 
     def delete_session(self, session_id: str) -> bool:
         with self._lock:
-            self._conn.execute("DELETE FROM rpg_codex WHERE session_id = ?", (session_id,))
             cur = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             self._conn.commit()
             return cur.rowcount > 0
@@ -473,82 +409,6 @@ class MemoryStore:
             "created_at": row["created_at"],
         }
 
-    def get_message(self, session_id: str, message_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM messages WHERE id = ? AND session_id = ?",
-                (message_id, session_id),
-            ).fetchone()
-            return self._row_to_message(row) if row is not None else None
-
-    def append_message_image(
-        self,
-        session_id: str,
-        message_id: str,
-        image_record: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM messages WHERE id = ? AND session_id = ?",
-                (message_id, session_id),
-            ).fetchone()
-            if row is None:
-                return None
-            images = _json_loads(row["images"], [])
-            if not isinstance(images, list):
-                images = []
-            record = dict(image_record)
-            if not record.get("id"):
-                record["id"] = uuid.uuid4().hex[:12]
-            images.append(record)
-            now = _utc_now()
-            self._conn.execute(
-                "UPDATE messages SET images = ? WHERE id = ? AND session_id = ?",
-                (_json_dumps(images), message_id, session_id),
-            )
-            self._conn.execute(
-                "UPDATE sessions SET updated_at = ? WHERE id = ?",
-                (now, session_id),
-            )
-            self._conn.commit()
-            return self.get_message(session_id, message_id)
-
-    def remove_message_image(
-        self,
-        session_id: str,
-        message_id: str,
-        image_id: str,
-    ) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM messages WHERE id = ? AND session_id = ?",
-                (message_id, session_id),
-            ).fetchone()
-            if row is None:
-                return None
-            images = _json_loads(row["images"], [])
-            if not isinstance(images, list):
-                images = []
-            filtered = [
-                img for img in images
-                if isinstance(img, dict)
-                and str(img.get("id") or "") != image_id
-                and str(img.get("path") or "") != image_id
-            ]
-            if len(filtered) == len(images):
-                return self._row_to_message(row)
-            now = _utc_now()
-            self._conn.execute(
-                "UPDATE messages SET images = ? WHERE id = ? AND session_id = ?",
-                (_json_dumps(filtered), message_id, session_id),
-            )
-            self._conn.execute(
-                "UPDATE sessions SET updated_at = ? WHERE id = ?",
-                (now, session_id),
-            )
-            self._conn.commit()
-            return self.get_message(session_id, message_id)
-
     def truncate_messages_from(
         self,
         session_id: str,
@@ -591,11 +451,7 @@ class MemoryStore:
                 return None
 
             title = (new_title or "").strip() or f"{orig['title']} (fork)"
-            forked = self.create_session(
-                title=title,
-                workspace_path=orig.get("workspace_path", ""),
-                kind=orig.get("kind", "harness"),
-            )
+            forked = self.create_session(title=title, workspace_path=orig.get("workspace_path", ""))
             fork_id = forked["id"]
 
             msgs = orig.get("messages", [])
@@ -1199,346 +1055,3 @@ class MemoryStore:
                 (automation_id, limit),
             ).fetchall()
             return [dict(r) for r in rows]
-
-    # ------------------------------------------------------------------
-    # Isolated RPG Codex & Session Settings (mode: "???")
-    # ------------------------------------------------------------------
-
-    RPG_CODEX_CATEGORIES = {"character", "inventory", "location", "quest", "lore"}
-    DEFAULT_RPG_ART_STYLE = (
-        "cinematic dark fantasy illustration, dramatic chiaroscuro lighting, "
-        "detailed brushwork, crisp facial fidelity, subtle film grain"
-    )
-    DEFAULT_RPG_NEGATIVE_PROMPT = (
-        "blurry, deformed hands, extra limbs, inconsistent face, watermark, text overlay, lowres"
-    )
-
-    @staticmethod
-    def _row_to_rpg_codex(row: sqlite3.Row) -> dict[str, Any]:
-        from urllib.parse import quote
-
-        ref_path = str(row["reference_image_path"] or "")
-        ref_url = f"/api/files/raw?path={quote(ref_path, safe='/')}" if ref_path else ""
-        attrs = _json_loads(row["attributes"], {})
-        if not isinstance(attrs, dict):
-            attrs = {}
-        return {
-            "id": row["id"],
-            "session_id": row["session_id"],
-            "category": row["category"],
-            "name": row["name"],
-            "summary": row["summary"],
-            "appearance": row["appearance"],
-            "attributes": attrs,
-            "reference_image_path": ref_path,
-            "reference_image_url": ref_url,
-            "pinned": bool(row["pinned"]),
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
-
-    def list_rpg_codex(
-        self,
-        session_id: str | None = None,
-        category: str | None = None,
-        include_global: bool = True,
-    ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if session_id is not None:
-            if include_global:
-                clauses.append("session_id IN (?, '')")
-                params.append(session_id)
-            else:
-                clauses.append("session_id = ?")
-                params.append(session_id)
-        if category:
-            cat = category.strip().lower()
-            if cat in self.RPG_CODEX_CATEGORIES:
-                clauses.append("category = ?")
-                params.append(cat)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT * FROM rpg_codex
-                {where}
-                ORDER BY pinned DESC, category ASC, updated_at DESC
-                """,
-                params,
-            ).fetchall()
-            return [self._row_to_rpg_codex(r) for r in rows]
-
-    def get_rpg_codex_entry(self, entry_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM rpg_codex WHERE id = ?", (entry_id,)
-            ).fetchone()
-            return self._row_to_rpg_codex(row) if row is not None else None
-
-    def add_rpg_codex_entry(
-        self,
-        *,
-        session_id: str = "",
-        category: str = "character",
-        name: str,
-        summary: str = "",
-        appearance: str = "",
-        attributes: dict[str, Any] | None = None,
-        reference_image_path: str = "",
-        pinned: bool = True,
-    ) -> dict[str, Any]:
-        clean_name = (name or "").strip()
-        if not clean_name:
-            raise ValueError("Codex entry name cannot be empty")
-        cat = (category or "character").strip().lower()
-        if cat not in self.RPG_CODEX_CATEGORIES:
-            cat = "character"
-        attrs = attributes if isinstance(attributes, dict) else {}
-        eid = uuid.uuid4().hex[:12]
-        now = _utc_now()
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO rpg_codex (
-                    id, session_id, category, name, summary, appearance,
-                    attributes, reference_image_path, pinned, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    eid,
-                    str(session_id or ""),
-                    cat,
-                    clean_name,
-                    str(summary or "").strip(),
-                    str(appearance or "").strip(),
-                    _json_dumps(attrs),
-                    str(reference_image_path or "").strip(),
-                    1 if pinned else 0,
-                    now,
-                    now,
-                ),
-            )
-            self._conn.commit()
-            return self.get_rpg_codex_entry(eid)  # type: ignore[return-value]
-
-    def update_rpg_codex_entry(self, entry_id: str, **patch: Any) -> dict[str, Any] | None:
-        with self._lock:
-            existing = self.get_rpg_codex_entry(entry_id)
-            if existing is None:
-                return None
-            allowed = {
-                "category",
-                "name",
-                "summary",
-                "appearance",
-                "attributes",
-                "reference_image_path",
-                "pinned",
-                "session_id",
-            }
-            updates: list[str] = []
-            params: list[Any] = []
-            for key, val in patch.items():
-                if key not in allowed or val is None:
-                    continue
-                if key == "category":
-                    cat = str(val).strip().lower()
-                    val = cat if cat in self.RPG_CODEX_CATEGORIES else existing["category"]
-                elif key == "name":
-                    cleaned = str(val).strip()
-                    if not cleaned:
-                        continue
-                    val = cleaned
-                elif key in ("summary", "appearance", "reference_image_path", "session_id"):
-                    val = str(val).strip()
-                elif key == "attributes":
-                    val = _json_dumps(val if isinstance(val, dict) else {})
-                elif key == "pinned":
-                    val = 1 if val else 0
-                updates.append(f"{key} = ?")
-                params.append(val)
-            if updates:
-                updates.append("updated_at = ?")
-                params.append(_utc_now())
-                params.append(entry_id)
-                self._conn.execute(
-                    f"UPDATE rpg_codex SET {', '.join(updates)} WHERE id = ?",
-                    params,
-                )
-                self._conn.commit()
-            return self.get_rpg_codex_entry(entry_id)
-
-    def upsert_rpg_codex_by_name(
-        self,
-        *,
-        session_id: str,
-        category: str,
-        name: str,
-        summary: str | None = None,
-        appearance: str | None = None,
-        attributes: dict[str, Any] | None = None,
-        reference_image_path: str | None = None,
-        pinned: bool | None = None,
-    ) -> dict[str, Any]:
-        clean_name = (name or "").strip()
-        if not clean_name:
-            raise ValueError("Codex entry name cannot be empty")
-        cat = (category or "character").strip().lower()
-        if cat not in self.RPG_CODEX_CATEGORIES:
-            cat = "character"
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT * FROM rpg_codex
-                WHERE session_id = ? AND category = ? AND LOWER(name) = LOWER(?)
-                LIMIT 1
-                """,
-                (str(session_id or ""), cat, clean_name),
-            ).fetchone()
-            if row is None:
-                return self.add_rpg_codex_entry(
-                    session_id=session_id,
-                    category=cat,
-                    name=clean_name,
-                    summary=summary or "",
-                    appearance=appearance or "",
-                    attributes=attributes if isinstance(attributes, dict) else {},
-                    reference_image_path=reference_image_path or "",
-                    pinned=True if pinned is None else bool(pinned),
-                )
-            existing = self._row_to_rpg_codex(row)
-            merged_attrs = dict(existing.get("attributes") or {})
-            if isinstance(attributes, dict):
-                merged_attrs.update(attributes)
-            patch: dict[str, Any] = {"attributes": merged_attrs}
-            if summary is not None and str(summary).strip():
-                patch["summary"] = str(summary).strip()
-            if appearance is not None and str(appearance).strip():
-                patch["appearance"] = str(appearance).strip()
-            if reference_image_path is not None and str(reference_image_path).strip():
-                patch["reference_image_path"] = str(reference_image_path).strip()
-            if pinned is not None:
-                patch["pinned"] = bool(pinned)
-            return self.update_rpg_codex_entry(existing["id"], **patch)  # type: ignore[return-value]
-
-    def delete_rpg_codex_entry(self, entry_id: str) -> bool:
-        with self._lock:
-            cur = self._conn.execute("DELETE FROM rpg_codex WHERE id = ?", (entry_id,))
-            self._conn.commit()
-            return cur.rowcount > 0
-
-    def delete_rpg_codex_by_name(self, session_id: str, category: str, name: str) -> bool:
-        clean_name = (name or "").strip()
-        if not clean_name:
-            return False
-        cat = (category or "character").strip().lower()
-        with self._lock:
-            cur = self._conn.execute(
-                """
-                DELETE FROM rpg_codex
-                WHERE session_id = ? AND category = ? AND LOWER(name) = LOWER(?)
-                """,
-                (str(session_id or ""), cat, clean_name),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
-
-    def get_rpg_settings(self, session_id: str) -> dict[str, Any]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM rpg_session_settings WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-            if row is None:
-                return {
-                    "session_id": session_id,
-                    "premise": "",
-                    "art_style": self.DEFAULT_RPG_ART_STYLE,
-                    "negative_prompt": self.DEFAULT_RPG_NEGATIVE_PROMPT,
-                    "aspect_ratio": "1:1",
-                    "auto_track_memory": True,
-                    "image_consistency_mode": "omni",
-                    "seed_base": None,
-                    "updated_at": "",
-                }
-            return {
-                "session_id": row["session_id"],
-                "premise": row["premise"],
-                "art_style": row["art_style"] or self.DEFAULT_RPG_ART_STYLE,
-                "negative_prompt": row["negative_prompt"],
-                "aspect_ratio": row["aspect_ratio"] or "1:1",
-                "auto_track_memory": bool(row["auto_track_memory"]),
-                "image_consistency_mode": row["image_consistency_mode"] or "omni",
-                "seed_base": row["seed_base"],
-                "updated_at": row["updated_at"],
-            }
-
-    def update_rpg_settings(self, session_id: str, **patch: Any) -> dict[str, Any]:
-        current = self.get_rpg_settings(session_id)
-        premise = str(patch["premise"]) if patch.get("premise") is not None else current["premise"]
-        art_style = str(patch["art_style"]).strip() if patch.get("art_style") is not None else current["art_style"]
-        if not art_style:
-            art_style = self.DEFAULT_RPG_ART_STYLE
-        negative_prompt = (
-            str(patch["negative_prompt"])
-            if patch.get("negative_prompt") is not None
-            else current["negative_prompt"]
-        )
-        aspect_ratio = str(patch["aspect_ratio"]) if patch.get("aspect_ratio") is not None else current["aspect_ratio"]
-        if aspect_ratio not in ("1:1", "16:9", "3:4", "4:3"):
-            aspect_ratio = "1:1"
-        auto_track = (
-            bool(patch["auto_track_memory"])
-            if patch.get("auto_track_memory") is not None
-            else current["auto_track_memory"]
-        )
-        consistency = (
-            str(patch["image_consistency_mode"])
-            if patch.get("image_consistency_mode") is not None
-            else current["image_consistency_mode"]
-        )
-        if consistency not in ("omni", "prompt"):
-            consistency = "omni"
-        seed_base = current["seed_base"]
-        if "seed_base" in patch:
-            raw_seed = patch["seed_base"]
-            if raw_seed in (None, ""):
-                seed_base = None
-            else:
-                try:
-                    seed_base = int(raw_seed)
-                except (TypeError, ValueError):
-                    seed_base = None
-        now = _utc_now()
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO rpg_session_settings (
-                    session_id, premise, art_style, negative_prompt, aspect_ratio,
-                    auto_track_memory, image_consistency_mode, seed_base, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    premise = excluded.premise,
-                    art_style = excluded.art_style,
-                    negative_prompt = excluded.negative_prompt,
-                    aspect_ratio = excluded.aspect_ratio,
-                    auto_track_memory = excluded.auto_track_memory,
-                    image_consistency_mode = excluded.image_consistency_mode,
-                    seed_base = excluded.seed_base,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    session_id,
-                    premise,
-                    art_style,
-                    negative_prompt,
-                    aspect_ratio,
-                    1 if auto_track else 0,
-                    consistency,
-                    seed_base,
-                    now,
-                ),
-            )
-            self._conn.commit()
-        return self.get_rpg_settings(session_id)

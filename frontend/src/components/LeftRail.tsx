@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Clock,
   Cpu,
-  Dices,
   Eye,
   File,
   FileCode,
@@ -47,13 +46,6 @@ interface LeftRailProps {
   onRenameSession: (id: string, title: string) => void;
   onPinSession?: (id: string, pinned: boolean) => void;
   onDeleteSession: (id: string) => void;
-  rpgSessions?: SessionSummary[];
-  activeRpgSessionId?: string | null;
-  onSelectRpgSession?: (id: string) => void;
-  onCreateRpgSession?: () => void;
-  onRenameRpgSession?: (id: string, title: string) => void;
-  onPinRpgSession?: (id: string, pinned: boolean) => void;
-  onDeleteRpgSession?: (id: string) => void;
   pinnedFiles?: string[];
   onTogglePinFile?: (relPath: string) => void;
   workspaceRoot: string;
@@ -78,7 +70,6 @@ interface LeftRailProps {
 
 const NAV_ITEMS: Array<{ id: WorkbenchMode; label: string; icon: typeof MessageSquare }> = [
   { id: 'harness', label: 'Harness', icon: MessageSquare },
-  { id: 'rpg', label: '???', icon: Dices },
   { id: 'studio', label: 'Image studio', icon: ImageIcon },
   { id: 'memory', label: 'Memory', icon: BookMarked },
   { id: 'mcp', label: 'MCP & tools', icon: Wrench },
@@ -259,13 +250,6 @@ export function LeftRail({
   onRenameSession,
   onPinSession,
   onDeleteSession,
-  rpgSessions = [],
-  activeRpgSessionId = null,
-  onSelectRpgSession,
-  onCreateRpgSession,
-  onRenameRpgSession,
-  onPinRpgSession,
-  onDeleteRpgSession,
   pinnedFiles = [],
   onTogglePinFile,
   workspaceRoot,
@@ -373,15 +357,10 @@ export function LeftRail({
     setEditingTitle(session.title);
   };
 
-  const isRpgMode = mode === 'rpg';
-  const displayedSessions = isRpgMode ? rpgSessions : sessions;
-  const displayedActiveSessionId = isRpgMode ? activeRpgSessionId : activeSessionId;
-
   const commitRename = (id: string) => {
     const trimmed = editingTitle.trim();
     if (trimmed) {
-      if (isRpgMode && onRenameRpgSession) onRenameRpgSession(id, trimmed);
-      else onRenameSession(id, trimmed);
+      onRenameSession(id, trimmed);
     }
     setEditingSessionId(null);
   };
@@ -396,7 +375,7 @@ export function LeftRail({
   const visibleTree = fileTree.filter((n) => n.name !== '.harness');
 
   const visibleNavItems = isSimple
-    ? NAV_ITEMS.filter((it) => it.id === 'harness' || it.id === 'rpg' || it.id === 'studio' || it.id === 'memory' || it.id === 'compute')
+    ? NAV_ITEMS.filter((it) => it.id === 'harness' || it.id === 'studio' || it.id === 'memory' || it.id === 'compute')
     : NAV_ITEMS;
 
   return (
@@ -444,21 +423,18 @@ export function LeftRail({
         })}
       </nav>
 
-      {/* Threads / Chronicles List */}
+      {/* Threads List */}
       <div
-        className={isSimple || isRpgMode ? 'flex flex-col min-h-0 flex-1' : 'flex flex-col min-h-0 shrink-0 max-h-[36%]'}
-        style={{ borderBottom: isSimple || isRpgMode ? 'none' : '1px solid var(--line)' }}
+        className={isSimple ? 'flex flex-col min-h-0 flex-1' : 'flex flex-col min-h-0 shrink-0 max-h-[36%]'}
+        style={{ borderBottom: isSimple ? 'none' : '1px solid var(--line)' }}
       >
         <div className="flex items-center justify-between px-3 py-2">
           <span className="text-[12.5px] font-medium" style={{ color: 'var(--muted)' }}>
-            {isRpgMode ? '??? Chronicles' : 'Threads'}
+            Threads
           </span>
           <button
             type="button"
-            onClick={() => {
-              if (isRpgMode && onCreateRpgSession) onCreateRpgSession();
-              else onCreateSession();
-            }}
+            onClick={onCreateSession}
             className="inline-flex items-center gap-1 px-2 py-1 text-[12px] font-medium cursor-pointer transition-colors"
             style={{
               backgroundColor: 'var(--surface-raised)',
@@ -466,7 +442,7 @@ export function LeftRail({
               borderRadius: 'var(--r-sm)',
               color: 'var(--ink)',
             }}
-            aria-label={isRpgMode ? 'Start new story' : 'Start new thread'}
+            aria-label="Start new thread"
           >
             <Plus size={12} />
             New
@@ -478,26 +454,26 @@ export function LeftRail({
             type="search"
             value={threadFilter}
             onChange={(e) => setThreadFilter(e.target.value)}
-            placeholder={isRpgMode ? 'Filter stories...' : 'Filter threads...'}
-            aria-label={isRpgMode ? 'Filter stories' : 'Filter threads'}
+            placeholder="Filter threads..."
+            aria-label="Filter threads"
             className="field-input !py-1 !px-2 !text-[12px]"
           />
         </div>
 
         <div className="overflow-y-auto px-2 pb-2 space-y-0.5">
-          {displayedSessions.length === 0 ? (
+          {sessions.length === 0 ? (
             <div className="px-2 py-2 text-[12.5px]" style={{ color: 'var(--muted)' }}>
-              {isRpgMode ? 'No stories yet.' : 'No threads yet.'}
+              No threads yet.
             </div>
           ) : (
-            displayedSessions
+            sessions
               .filter((s) =>
                 !threadFilter.trim()
                   ? true
                   : (s.title || 'Untitled thread').toLowerCase().includes(threadFilter.trim().toLowerCase()),
               )
               .map((session) => {
-              const active = session.id === displayedActiveSessionId;
+              const active = session.id === activeSessionId;
               const isEditing = editingSessionId === session.id;
               const isRunning = runningSessionIds.has(session.id);
               const needsApproval = approvalSessionIds.has(session.id);
@@ -547,12 +523,8 @@ export function LeftRail({
                       <button
                         type="button"
                         onClick={() => {
-                          if (isRpgMode && onSelectRpgSession) {
-                            onSelectRpgSession(session.id);
-                          } else {
-                            onSelectSession(session.id);
-                            if (mode !== 'harness') onModeChange('harness');
-                          }
+                          onSelectSession(session.id);
+                          if (mode !== 'harness') onModeChange('harness');
                           if (isMobile) onCloseMobile?.();
                         }}
                         className="flex flex-col min-w-0 flex-1 text-left cursor-pointer"
@@ -583,14 +555,11 @@ export function LeftRail({
                         </span>
                       </button>
                       <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shrink-0">
-                        {(isRpgMode ? onPinRpgSession : onPinSession) && (
+                        {onPinSession && (
                           <button
                             type="button"
                             className="btn-icon !w-6 !h-6"
-                            onClick={() => {
-                              if (isRpgMode && onPinRpgSession) onPinRpgSession(session.id, !session.pinned);
-                              else onPinSession?.(session.id, !session.pinned);
-                            }}
+                            onClick={() => onPinSession(session.id, !session.pinned)}
                             aria-label={session.pinned ? `Unpin ${session.title}` : `Pin ${session.title}`}
                             title={session.pinned ? 'Unpin thread' : 'Pin thread'}
                             style={session.pinned ? { color: 'var(--action)' } : undefined}
@@ -610,10 +579,7 @@ export function LeftRail({
                         <button
                           type="button"
                           className="btn-icon !w-6 !h-6"
-                          onClick={() => {
-                            if (isRpgMode && onDeleteRpgSession) onDeleteRpgSession(session.id);
-                            else onDeleteSession(session.id);
-                          }}
+                          onClick={() => onDeleteSession(session.id)}
                           aria-label={`Delete ${session.title}`}
                           title="Delete thread"
                         >
@@ -629,8 +595,8 @@ export function LeftRail({
         </div>
       </div>
 
-      {/* Workspace & Files Tree (hidden in Simple & ??? RPG mode) */}
-      {!isSimple && !isRpgMode && (
+      {/* Workspace & Files Tree (hidden in Simple mode) */}
+      {!isSimple && (
       <div
         className="flex flex-col flex-1 min-h-0"
         onDragOver={(e) => {

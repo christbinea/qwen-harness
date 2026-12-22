@@ -521,7 +521,7 @@ class ColabClient:
     async def edit_image(
         self,
         prompt: str,
-        image_b64: str | None = None,
+        image_b64: str,
         negative_prompt: str = "",
         width: int | None = None,
         height: int | None = None,
@@ -529,41 +529,19 @@ class ColabClient:
         guidance_scale: float | None = None,
         seed: int | None = None,
         turbo: bool = True,
-        images_b64: list[str] | None = None,
     ) -> dict[str, Any]:
         url = self._require_base_url()
         eff_guidance = guidance_scale if guidance_scale is not None else (1.0 if turbo else 4.0)
-
-        def _strip_data_url(raw: str) -> str:
-            s = raw.strip()
-            return s.split(",", 1)[1] if s.startswith("data:") and "," in s else s
-
-        clean_images: list[str] = []
-        seen: set[str] = set()
-        for item in ([image_b64] if image_b64 else []) + list(images_b64 or []):
-            if not item or not str(item).strip():
-                continue
-            cleaned = _strip_data_url(str(item))
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                clean_images.append(cleaned)
-
-        if not clean_images:
-            raise ColabBridgeError("At least one reference image is required for image editing.", status_code=400)
-
+        # Strip optional data URL prefix so bridge always receives raw base64.
+        clean_b64 = image_b64.split(",", 1)[1] if image_b64.startswith("data:") and "," in image_b64 else image_b64
         payload: dict[str, Any] = {
             "prompt": prompt,
+            "image_b64": clean_b64,
             "negative_prompt": negative_prompt or "",
             "steps": int(steps),
             "guidance_scale": float(eff_guidance),
             "turbo": bool(turbo),
         }
-        # Send strictly either image_b64 (single) OR images_b64 (multi-ref), never both,
-        # because colab/gpu_bridge.py prepends image_b64 onto images_b64 when both are present.
-        if len(clean_images) == 1:
-            payload["image_b64"] = clean_images[0]
-        else:
-            payload["images_b64"] = clean_images
         if width is not None:
             payload["width"] = int(width)
         if height is not None:
