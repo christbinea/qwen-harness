@@ -1607,6 +1607,29 @@ def _check_hf_file_access(repo_id: str, filename: str, token: str = "") -> int |
     return None
 
 
+def _count_mesh_vertices_faces(glb: Any) -> tuple[int, int]:
+    """Safely count vertices and faces on a trimesh.Trimesh or trimesh.Scene without bool-testing ndarrays."""
+    verts_attr = getattr(glb, "vertices", None)
+    faces_attr = getattr(glb, "faces", None)
+    if verts_attr is not None or faces_attr is not None:
+        v_count = int(len(verts_attr)) if verts_attr is not None else 0
+        f_count = int(len(faces_attr)) if faces_attr is not None else 0
+        return v_count, f_count
+    geom = getattr(glb, "geometry", None)
+    if isinstance(geom, dict):
+        v_total = 0
+        f_total = 0
+        for sub in geom.values():
+            sv = getattr(sub, "vertices", None)
+            sf = getattr(sub, "faces", None)
+            if sv is not None:
+                v_total += int(len(sv))
+            if sf is not None:
+                f_total += int(len(sf))
+        return v_total, f_total
+    return 0, 0
+
+
 class Trellis2Engine:
     """Wraps microsoft/TRELLIS.2-4B Image-to-3D pipeline with PBR GLB export."""
 
@@ -1886,7 +1909,8 @@ class Trellis2Engine:
             if stage_cb:
                 stage_cb("baking_glb")
 
-            attr_layout = getattr(mesh, "layout", None) or getattr(self._pipe, "pbr_attr_layout", None)
+            mesh_layout = getattr(mesh, "layout", None)
+            attr_layout = mesh_layout if mesh_layout is not None else getattr(self._pipe, "pbr_attr_layout", None)
             glb = _call_filtered_kwargs(
                 o_voxel.postprocess.to_glb,
                 vertices=mesh.vertices,
@@ -1918,8 +1942,7 @@ class Trellis2Engine:
                 except Exception:
                     pass
 
-            vertices = int(len(getattr(glb, "vertices", []) or []))
-            faces = int(len(getattr(glb, "faces", []) or []))
+            vertices, faces = _count_mesh_vertices_faces(glb)
             elapsed_s = round(time.time() - t0, 2)
         except Exception as exc:
             low = str(exc).lower()
@@ -2366,6 +2389,7 @@ def _run_trellis_worker(host: str, port: int) -> None:
                 state["stage"] = "ready"
                 self._send_json(200, result)
             except ValueError as exc:
+                logger.exception("TRELLIS.2 worker ValueError")
                 state["stage"] = "ready"
                 self._send_json(400, {"error": str(exc)})
             except Exception as exc:

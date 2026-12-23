@@ -429,3 +429,80 @@ def test_trellis_dinov3_fast_fail_and_birefnet_override(
     assert "checking_hf_access" in stages
 
 
+def test_trellis_generate_handles_numpy_like_glb_arrays_and_scene(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    mod = _load_gpu_bridge()
+
+    class _StrictArray:
+        def __init__(self, n: int) -> None:
+            self._n = n
+
+        def __len__(self) -> int:
+            return self._n
+
+        def __bool__(self) -> bool:
+            raise ValueError(
+                "The truth value of an array with more than one element is ambiguous. "
+                "Use a.any() or a.all()"
+            )
+
+    class _FakeTrimesh:
+        def __init__(self, v: int, f: int) -> None:
+            self.vertices = _StrictArray(v)
+            self.faces = _StrictArray(f)
+
+        def export(self, path: str, extension_webp: bool = False) -> None:
+            Path(path).write_bytes(_make_test_glb(3))
+
+    # 1. Helper handles Trimesh-like ndarrays and Scene-like geometry dicts without bool()
+    assert mod._count_mesh_vertices_faces(_FakeTrimesh(12, 20)) == (12, 20)
+    scene_like = types.SimpleNamespace(
+        geometry={"a": _FakeTrimesh(5, 4), "b": _FakeTrimesh(7, 16)}
+    )
+    assert mod._count_mesh_vertices_faces(scene_like) == (12, 20)
+    assert mod._count_mesh_vertices_faces(object()) == (0, 0)
+
+    # Optionally check real numpy arrays if numpy is available in the test environment
+    try:
+        import numpy as np  # type: ignore
+
+        np_mesh = types.SimpleNamespace(
+            vertices=np.zeros((12, 3), dtype=np.float32),
+            faces=np.zeros((20, 3), dtype=np.int32),
+        )
+        assert mod._count_mesh_vertices_faces(np_mesh) == (12, 20)
+    except ImportError:
+        pass
+
+    # 2. Full Trellis2Engine.generate() succeeds with strict ndarray vertices/faces & layout
+    fake_mesh = types.SimpleNamespace(
+        vertices=_StrictArray(12),
+        faces=_StrictArray(20),
+        attrs=None,
+        coords=None,
+        layout={"base_color": slice(0, 3)},
+        voxel_size=0.01,
+    )
+    fake_ovoxel = types.ModuleType("o_voxel")
+    fake_ovoxel.postprocess = types.SimpleNamespace(
+        to_glb=lambda **_kw: _FakeTrimesh(12, 20)
+    )
+    monkeypatch.setitem(sys.modules, "o_voxel", fake_ovoxel)
+    monkeypatch.setattr(mod, "_release_cuda_memory", lambda: None)
+
+    cfg = mod.BridgeConfig(api_key="glb-array-test", vram_total_mb_hint=23034)
+    engine = mod.Trellis2Engine(cfg)
+    engine._pipe = types.SimpleNamespace(run=lambda **_kw: [fake_mesh], pbr_attr_layout=None)
+
+    img_b64 = base64.b64encode(_tiny_png_bytes()).decode("ascii")
+    res = engine.generate(image_b64=img_b64, seed=123, pipeline_type="1024_cascade")
+    item = res["data"][0]
+    assert item["vertices"] == 12
+    assert item["faces"] == 20
+    assert base64.b64decode(item["glb_b64"])[:4] == b"glTF"
+
+
+

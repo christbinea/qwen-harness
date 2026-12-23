@@ -1036,6 +1036,18 @@ def _check_local_bridge(port: int, api_key: str) -> bool:
     except Exception:
         return False
 
+# Sync updated gpu_bridge.py from repo before checking/starting the local GPU Bridge.
+repo_bridge = repo_dir / "colab" / "gpu_bridge.py"
+bridge_script = Path(bridge_info.get("bridge_script", "/content/gpu_bridge.py"))
+if repo_bridge.is_file() and (
+    not bridge_script.exists() or repo_bridge.read_bytes() != bridge_script.read_bytes()
+):
+    print("Syncing updated colab/gpu_bridge.py -> /content/gpu_bridge.py and restarting GPU Bridge...")
+    bridge_script.write_bytes(repo_bridge.read_bytes())
+    subprocess.run("pkill -f '/content/bridge_supervisor.py' || true", shell=True)
+    subprocess.run("pkill -f '/content/gpu_bridge.py' || true", shell=True)
+    time.sleep(1.2)
+
 # Ensure local GPU Bridge (port 18000) is alive before booting Full Harness.
 if not _check_local_bridge(BRIDGE_PORT, BRIDGE_API_KEY):
     print(f"GPU Bridge not responding on 127.0.0.1:{{BRIDGE_PORT}}; auto-starting...")
