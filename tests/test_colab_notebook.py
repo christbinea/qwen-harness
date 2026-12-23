@@ -1005,8 +1005,13 @@ def test_harness_cors_wraps_auth_errors_and_cell6_hardened(tmp_path: Path) -> No
     cell6 = code_cells[5]
     ast.parse(_clean_cell_source_for_ast(cell6), filename="cell_6_harness")
     for marker in (
+        'TUNNEL_PROVIDER = "gradio"',
+        "frpc_linux_amd64",
+        "api.gradio.app/v2/tunnel-request",
+        "gradio\\.live",
+        "pinggy\\.net",
         "nokey@localhost.run",
-        "x:passpreflight",
+        "allowpreflight=True",
         "cloudflared-linux-amd64",
         "pyngrok",
         "harness_tunnel_runner.py",

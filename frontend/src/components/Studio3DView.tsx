@@ -76,6 +76,70 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+async function prepare3DSourceFile(file: File): Promise<File> {
+  const MAX_DIM = 1024;
+  const MAX_BYTES = 350 * 1024;
+  let objectUrl = '';
+  try {
+    objectUrl = URL.createObjectURL(file);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('decode failed'));
+      el.src = objectUrl;
+    });
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+    const maxDim = Math.max(srcW, srcH);
+    if (!srcW || !srcH || (maxDim <= MAX_DIM && file.size <= MAX_BYTES)) {
+      return file;
+    }
+
+    const scale = maxDim > MAX_DIM ? MAX_DIM / maxDim : 1;
+    const targetW = Math.max(1, Math.round(srcW * scale));
+    const targetH = Math.max(1, Math.round(srcH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    let hasAlpha = false;
+    try {
+      const data = ctx.getImageData(0, 0, targetW, targetH).data;
+      // Step by 16 pixels (64 bytes) for fast transparency detection.
+      for (let i = 3; i < data.length; i += 64) {
+        if (data[i] < 250) {
+          hasAlpha = true;
+          break;
+        }
+      }
+    } catch {
+      hasAlpha = file.type === 'image/png' || file.type === 'image/webp';
+    }
+
+    const outMime = hasAlpha ? 'image/png' : 'image/jpeg';
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, outMime, hasAlpha ? undefined : 0.92),
+    );
+    if (!blob) return file;
+    if (maxDim <= MAX_DIM && blob.size >= file.size) {
+      return file;
+    }
+
+    const dotIdx = file.name.lastIndexOf('.');
+    const baseName = dotIdx > 0 ? file.name.slice(0, dotIdx) : file.name || 'source';
+    const ext = hasAlpha ? '.png' : '.jpg';
+    return new File([blob], `${baseName}${ext}`, { type: blob.type || outMime });
+  } catch {
+    return file;
+  } finally {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export function Studio3DView({
   models,
   gallery,
@@ -266,9 +330,10 @@ export function Studio3DView({
     startedAtRef.current = Date.now();
 
     try {
+      const preparedFile = sourceFile ? await prepare3DSourceFile(sourceFile) : undefined;
       const submitted = await submit3DJob({
         image_path: sourcePath ?? undefined,
-        file: sourceFile ?? undefined,
+        file: preparedFile,
         pipeline_type: pipelineType,
         texture_size: textureSize,
         decimation_target: decimationTarget,

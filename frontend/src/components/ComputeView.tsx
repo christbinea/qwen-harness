@@ -255,7 +255,7 @@ export function ComputeView({
                   type="url"
                   value={remoteUrl}
                   onChange={(e) => setRemoteUrl(e.target.value)}
-                  placeholder="https://xxxx.app.lhr.life"
+                  placeholder="https://xxxx.gradio.live"
                   className="field-input font-mono-code !text-[12.5px]"
                 />
               </div>
@@ -482,6 +482,11 @@ export function ComputeView({
                     <div className="font-mono-code text-[13px] truncate" style={{ color: 'var(--ink)' }}>
                       {gpuStatus?.model_3d || 'microsoft/TRELLIS.2-4B'}
                     </div>
+                    {gpuStatus?.trellis_ready && vramTotal > 0 && vramTotal < 38000 && (
+                      <div className="font-mono-code text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                        Low-VRAM offload (loads onto GPU during generation)
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -491,7 +496,7 @@ export function ComputeView({
                   style={{ borderTop: '1px solid var(--line)' }}
                 >
                   <div className="text-[12.5px]" style={{ color: 'var(--muted)' }}>
-                    Active GPU allocation (24 GB L4 swaps automatically between LLM and Image)
+                    Active GPU allocation (24 GB L4 swaps automatically between LLM, Image, and 3D)
                   </div>
                   <div className="flex items-center gap-1.5">
                     {(

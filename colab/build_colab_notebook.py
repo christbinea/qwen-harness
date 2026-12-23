@@ -823,18 +823,22 @@ print(f"Supervised GPU Bridge live at http://127.0.0.1:{{BRIDGE_PORT}}")
 print(json.dumps(status_payload, indent=2))
 '''
 
-    tunnel_runner_src = r'''"""Persistent public tunnel supervisor for Qwen Harness Cell 5."""
+    tunnel_runner_src = r'''"""Persistent public tunnel supervisor for Qwen Harness Cell 6."""
+import json
 import os
+import secrets
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 LOG_PATH = Path(os.environ.get("TUNNEL_LOG", "/content/harness_tunnel.log"))
-PROVIDER = os.environ.get("TUNNEL_PROVIDER", "localhost.run").strip().lower()
+PROVIDER = os.environ.get("TUNNEL_PROVIDER", "gradio").strip().lower()
 PORT = int(os.environ.get("HARNESS_PORT", "18100"))
 NGROK_TOKEN = os.environ.get("NGROK_AUTHTOKEN", "").strip()
 CF_BIN = os.environ.get("CF_BIN", "/usr/local/bin/cloudflared")
+FRPC_BIN = os.environ.get("FRPC_BIN", "/usr/local/bin/frpc_linux_amd64")
 
 
 def _log(msg: str) -> None:
@@ -857,7 +861,38 @@ def _stream_cmd(cmd: list[str], *, keep_stdin_open: bool = False) -> None:
 
 def main() -> None:
     _log(f"[runner] Starting tunnel provider={PROVIDER} for 127.0.0.1:{PORT}")
-    if PROVIDER == "localhost.run":
+    if PROVIDER == "gradio":
+        remote_host, remote_port = "gradio-live.com", 7000
+        try:
+            with urllib.request.urlopen("https://api.gradio.app/v2/tunnel-request", timeout=15) as r:
+                payload = json.loads(r.read().decode("utf-8"))
+                if isinstance(payload, list) and payload:
+                    remote_host = str(payload[0].get("host") or remote_host)
+                    remote_port = int(payload[0].get("port") or remote_port)
+        except Exception as exc:
+            _log(f"[runner] tunnel-request lookup failed ({exc}); using default {remote_host}:{remote_port}")
+        share_token = secrets.token_urlsafe(32)
+        _stream_cmd(
+            [
+                FRPC_BIN,
+                "http",
+                "-n",
+                share_token,
+                "-l",
+                str(PORT),
+                "-i",
+                "127.0.0.1",
+                "--uc",
+                "--sd",
+                "random",
+                "--ue",
+                "--server_addr",
+                f"{remote_host}:{remote_port}",
+                "--disable_log_color",
+            ],
+            keep_stdin_open=False,
+        )
+    elif PROVIDER == "localhost.run":
         _stream_cmd(
             [
                 "ssh",
@@ -878,7 +913,8 @@ def main() -> None:
 
         tunnel = pinggy.start_tunnel(
             forwardto=f"127.0.0.1:{PORT}",
-            arguments="x:passpreflight",
+            allowpreflight=True,
+            autoreconnect=True,
         )
         for u in getattr(tunnel, "urls", []) or []:
             _log(f"TUNNEL_URL={u}")
@@ -917,9 +953,10 @@ if __name__ == "__main__":
 # @title 6. Start Full Harness Backend & Public Magic Link (GitHub Pages — Laptop & Phone)
 GITHUB_REPO_URL = "https://github.com/christbinea/qwen-harness.git"  # @param {{type:"string"}}
 GITHUB_PAGES_URL = "https://christbinea.github.io/qwen-harness/"  # @param {{type:"string"}}
-TUNNEL_PROVIDER = "localhost.run"  # @param ["localhost.run", "pinggy", "cloudflared", "ngrok"]
+TUNNEL_PROVIDER = "gradio"  # @param ["gradio", "pinggy", "cloudflared", "ngrok", "localhost.run"]
 NGROK_AUTHTOKEN = ""  # @param {{type:"string"}}
 
+import hashlib
 import json
 import os
 import re
@@ -1052,6 +1089,7 @@ cfg_path.write_text(json.dumps(existing_cfg, indent=2), encoding="utf-8")
 HARNESS_PORT = 18100
 subprocess.run("pkill -f 'uvicorn backend.server:app.*18100' || true", shell=True)
 subprocess.run("pkill -f '/content/harness_tunnel_runner.py' || true", shell=True)
+subprocess.run("pkill -f 'frpc_linux_amd64' || true", shell=True)
 subprocess.run("pkill -f 'nokey@localhost.run' || true", shell=True)
 subprocess.run(f"pkill -f 'cloudflared.*127\\\\.0\\\\.0\\\\.1:{{HARNESS_PORT}}' || true", shell=True)
 time.sleep(1.0)
@@ -1124,8 +1162,9 @@ if GITHUB_PAGES_URL.strip():
         pages_origin = f"{{parsed_pages.scheme}}://{{parsed_pages.netloc}}"
 
 URL_PATTERNS = {{
+    "gradio": re.compile(r"https://[a-zA-Z0-9.-]+\\.gradio\\.live"),
     "localhost.run": re.compile(r"https://[a-zA-Z0-9.-]+\\.lhr\\.(?:life|rocks)"),
-    "pinggy": re.compile(r"https://[a-zA-Z0-9.-]+\\.(?:pinggy\\.link|pinggy\\.online|pinggy-free\\.link)"),
+    "pinggy": re.compile(r"https://[a-zA-Z0-9.-]+\\.(?:pinggy\\.net|pinggy\\.link|pinggy\\.online|pinggy-free\\.link)"),
     "cloudflared": re.compile(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com"),
     "ngrok": re.compile(r"https://[a-zA-Z0-9.-]+\\.ngrok(?:-free)?\\.(?:app|dev|io)"),
 }}
@@ -1137,7 +1176,32 @@ def _provider_extra_headers(provider: str) -> dict:
         return {{"ngrok-skip-browser-warning": "true"}}
     return {{}}
 
+FRPC_URL = "https://cdn-media.huggingface.co/frpc-gradio-0.3/frpc_linux_amd64"
+FRPC_SHA256 = "c791d1f047b41ff5885772fc4bf20b797c6059bbd82abb9e31de15e55d6a57c4"
+
+def _verify_sha256(path: Path, expected: str) -> bool:
+    if not path.exists():
+        return False
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().lower() == expected.lower()
+
 def _prepare_provider(provider: str) -> str:
+    if provider == "gradio":
+        frpc_bin = Path("/usr/local/bin/frpc_linux_amd64")
+        if frpc_bin.exists() and not _verify_sha256(frpc_bin, FRPC_SHA256):
+            print("[WARN] Cached frpc_linux_amd64 checksum mismatch; re-downloading...")
+            frpc_bin.unlink(missing_ok=True)
+        if not frpc_bin.exists():
+            print("Downloading Gradio frpc tunnel binary...")
+            subprocess.run(["curl", "-fsSL", "-o", str(frpc_bin), FRPC_URL], check=True)
+            if not _verify_sha256(frpc_bin, FRPC_SHA256):
+                frpc_bin.unlink(missing_ok=True)
+                raise RuntimeError("Downloaded frpc_linux_amd64 failed SHA-256 verification.")
+        os.chmod(frpc_bin, 0o755)
+        return str(frpc_bin)
     if provider == "pinggy":
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pinggy"], check=True)
     elif provider == "ngrok":
@@ -1165,6 +1229,7 @@ def _prepare_provider(provider: str) -> str:
 
 def _kill_tunnels() -> None:
     subprocess.run("pkill -f '/content/harness_tunnel_runner.py' || true", shell=True)
+    subprocess.run("pkill -f 'frpc_linux_amd64' || true", shell=True)
     subprocess.run("pkill -f 'nokey@localhost.run' || true", shell=True)
     subprocess.run(f"pkill -f 'cloudflared.*127\\\\.0\\\\.0\\\\.1:{{HARNESS_PORT}}' || true", shell=True)
     time.sleep(0.8)
@@ -1173,13 +1238,14 @@ def _start_and_verify_tunnel(provider: str) -> tuple[str, bool, Path]:
     cf_log = Path("/content/harness_tunnel.log")
     _kill_tunnels()
     cf_log.write_text("", encoding="utf-8")
-    cf_bin_path = _prepare_provider(provider)
+    bin_path = _prepare_provider(provider)
 
     t_env = os.environ.copy()
     t_env["TUNNEL_LOG"] = str(cf_log)
     t_env["TUNNEL_PROVIDER"] = provider
     t_env["HARNESS_PORT"] = str(HARNESS_PORT)
-    t_env["CF_BIN"] = cf_bin_path
+    t_env["FRPC_BIN"] = bin_path if provider == "gradio" else "/usr/local/bin/frpc_linux_amd64"
+    t_env["CF_BIN"] = bin_path if provider == "cloudflared" else "/usr/local/bin/cloudflared"
     t_env["NGROK_AUTHTOKEN"] = (NGROK_AUTHTOKEN or os.environ.get("NGROK_AUTHTOKEN", "")).strip()
     t_env["PYTHONUNBUFFERED"] = "1"
 
@@ -1251,7 +1317,7 @@ selected = TUNNEL_PROVIDER.strip().lower()
 if selected == "ngrok":
     provider_order = ["ngrok"]
 else:
-    provider_order = [selected] + [p for p in ("localhost.run", "pinggy", "cloudflared") if p != selected]
+    provider_order = [selected] + [p for p in ("gradio", "pinggy", "cloudflared", "localhost.run") if p != selected]
 
 active_provider = selected
 harness_tunnel_url = ""
@@ -2224,8 +2290,9 @@ def validate_notebook(nb: dict) -> None:
         "pozzettiandrea.github.io/cuda-wheels",
         "trellis2_venv",
         "_resolve_worker_python",
+        "frpc_linux_amd64",
         "nokey@localhost.run",
-        "x:passpreflight",
+        "allowpreflight=True",
         "harness_tunnel_runner.py",
     ]
     missing = [m for m in required_markers if m not in combined]

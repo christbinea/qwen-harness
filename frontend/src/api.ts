@@ -247,7 +247,7 @@ export async function testBackendConnection(
     error:
       `Failed to fetch — could not reach ${cleanUrl}. ` +
       'Make sure Colab Cell 6 is still running (re-run Cell 6 for a fresh link), ' +
-      'or switch TUNNEL_PROVIDER in Cell 6 (localhost.run / pinggy / ngrok / cloudflared).' +
+      'or switch TUNNEL_PROVIDER in Cell 6 (gradio / pinggy / cloudflared / ngrok / localhost.run).' +
       (rawMsg && rawMsg.toLowerCase() !== 'failed to fetch' ? ` (${rawMsg})` : ''),
   };
 }
@@ -1381,37 +1381,51 @@ export async function list3DModels(): Promise<Generated3DModelItem[]> {
 }
 
 export async function submit3DJob(opts: Model3DGenerateOptions): Promise<{ job_id: string; status: string; stage: string }> {
-  if (opts.file) {
-    const form = new FormData();
-    form.append('file', opts.file);
-    form.append('pipeline_type', opts.pipeline_type ?? '1024_cascade');
-    form.append('texture_size', String(opts.texture_size ?? 2048));
-    form.append('decimation_target', String(opts.decimation_target ?? 300000));
-    form.append('remesh', opts.remesh === false ? 'false' : 'true');
-    form.append('preprocess_image', opts.preprocess_image === false ? 'false' : 'true');
-    if (opts.seed !== undefined && opts.seed !== null) form.append('seed', String(opts.seed));
-    if (opts.ss_guidance_strength !== undefined) form.append('ss_guidance_strength', String(opts.ss_guidance_strength));
-    if (opts.ss_sampling_steps !== undefined) form.append('ss_sampling_steps', String(opts.ss_sampling_steps));
-    if (opts.slat_guidance_strength !== undefined) form.append('slat_guidance_strength', String(opts.slat_guidance_strength));
-    if (opts.slat_sampling_steps !== undefined) form.append('slat_sampling_steps', String(opts.slat_sampling_steps));
-    return requestJson('/api/3d/jobs', { method: 'POST', body: form });
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 45_000);
+  try {
+    if (opts.file) {
+      const form = new FormData();
+      form.append('file', opts.file);
+      form.append('pipeline_type', opts.pipeline_type ?? '1024_cascade');
+      form.append('texture_size', String(opts.texture_size ?? 2048));
+      form.append('decimation_target', String(opts.decimation_target ?? 300000));
+      form.append('remesh', opts.remesh === false ? 'false' : 'true');
+      form.append('preprocess_image', opts.preprocess_image === false ? 'false' : 'true');
+      if (opts.seed !== undefined && opts.seed !== null) form.append('seed', String(opts.seed));
+      if (opts.ss_guidance_strength !== undefined) form.append('ss_guidance_strength', String(opts.ss_guidance_strength));
+      if (opts.ss_sampling_steps !== undefined) form.append('ss_sampling_steps', String(opts.ss_sampling_steps));
+      if (opts.slat_guidance_strength !== undefined) form.append('slat_guidance_strength', String(opts.slat_guidance_strength));
+      if (opts.slat_sampling_steps !== undefined) form.append('slat_sampling_steps', String(opts.slat_sampling_steps));
+      return await requestJson('/api/3d/jobs', { method: 'POST', body: form, signal: controller.signal });
+    }
+    return await requestJson('/api/3d/jobs', {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({
+        image_path: opts.image_path,
+        pipeline_type: opts.pipeline_type ?? '1024_cascade',
+        texture_size: opts.texture_size ?? 2048,
+        decimation_target: opts.decimation_target ?? 300000,
+        remesh: opts.remesh !== false,
+        preprocess_image: opts.preprocess_image !== false,
+        seed: opts.seed ?? null,
+        ss_guidance_strength: opts.ss_guidance_strength ?? 7.5,
+        ss_sampling_steps: opts.ss_sampling_steps ?? 12,
+        slat_guidance_strength: opts.slat_guidance_strength ?? 7.5,
+        slat_sampling_steps: opts.slat_sampling_steps ?? 12,
+      }),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(
+        'Timed out sending image to Colab after 45s. Your tunnel may be throttling uploads — re-run Colab Cell 6 with TUNNEL_PROVIDER="gradio" (or "pinggy") and reconnect.',
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
   }
-  return requestJson('/api/3d/jobs', {
-    method: 'POST',
-    body: JSON.stringify({
-      image_path: opts.image_path,
-      pipeline_type: opts.pipeline_type ?? '1024_cascade',
-      texture_size: opts.texture_size ?? 2048,
-      decimation_target: opts.decimation_target ?? 300000,
-      remesh: opts.remesh !== false,
-      preprocess_image: opts.preprocess_image !== false,
-      seed: opts.seed ?? null,
-      ss_guidance_strength: opts.ss_guidance_strength ?? 7.5,
-      ss_sampling_steps: opts.ss_sampling_steps ?? 12,
-      slat_guidance_strength: opts.slat_guidance_strength ?? 7.5,
-      slat_sampling_steps: opts.slat_sampling_steps ?? 12,
-    }),
-  });
 }
 
 export async function list3DJobs(): Promise<Model3DJobRecord[]> {
